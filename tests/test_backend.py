@@ -8,6 +8,8 @@ the environment's real tool ownership.
 """
 
 import importlib
+import contextlib
+import io
 import json
 import os
 import pwd
@@ -200,6 +202,208 @@ class BackendTest(unittest.TestCase):
         # disable that titlebar; otherwise the gap only moves the client.
         self.assertIn('["hyprbars:no_bar"] = true', backend.RULES_BODY)
         self.assertIn("titlebar ABOVE the client", backend.RULES_BODY)
+
+    def test_rules_body_emits_no_bar_only_with_hyprbars(self):
+        # The no_bar key is a hyprbars rule. The absence path must be the exact
+        # pre-hyprbars body: no key, no explanatory comment, same markers and
+        # table fields, so a host without the plugin sees no new config errors.
+        present = backend.rules_body(True)
+        absent = backend.rules_body(False)
+        self.assertEqual(present, backend.RULES_BODY)
+        self.assertEqual(absent, backend.RULES_BODY_WITHOUT_HYPRBARS)
+        self.assertIn('["hyprbars:no_bar"] = true', present)
+        self.assertIn("titlebar ABOVE the client", present)
+        self.assertNotIn("hyprbars", absent)
+        self.assertNotIn("no_bar", absent)
+        for body in (present, absent):
+            self.assertIn(backend.RULES_BEGIN, body)
+            self.assertIn(backend.RULES_END, body)
+            self.assertIn('o.window("org.omarchy.dropdown-terminal"', body)
+            self.assertIn('animation = "popin 90%"', body)
+            self.assertIn('move = { "(monitor_w*10/100)", "34" }', body)
+
+    def test_generated_rules_table_parses_with_and_without_hyprbars(self):
+        # Execute the generated file with a stubbed o/hl: a stray comma or a
+        # broken table in either path is a Lua syntax error, and the captured
+        # table proves which path emitted the hyprbars key. Skipped only when no
+        # lua interpreter is installed (the reposition test uses the same guard).
+        lua = shutil.which("lua")
+        if lua is None:
+            self.skipTest("no lua interpreter to execute the generated rules")
+        for hyprbars in (False, True):
+            rules = backend.rules_body(hyprbars)
+            handle, path = tempfile.mkstemp(prefix="ddt-rules-", suffix=".lua")
+            os.close(handle)
+            self.addCleanup(os.unlink, path)
+            with open(path, "w") as stream:
+                stream.write(rules)
+            expected = "true" if hyprbars else "nil"
+            script = (
+                "local captured\n"
+                "o = { window = function(_, rules) captured = rules end }\n"
+                "hl = { config = function() end, on = function() end,"
+                " animation = function() end }\n"
+                f"dofile({json.dumps(path)})\n"
+                'assert(captured, "o.window was not called")\n'
+                f'assert(captured["hyprbars:no_bar"] == {expected},'
+                ' "no_bar key mismatch")\n'
+                'print("table-ok")\n'
+            )
+            completed = subprocess.run(
+                [lua, "-e", script], capture_output=True, text=True, timeout=20
+            )
+            self.assertEqual(
+                completed.returncode,
+                0,
+                f"generated rules (hyprbars={hyprbars}) did not parse: "
+                f"{completed.stdout}\n{completed.stderr}",
+            )
+            self.assertIn("table-ok", completed.stdout)
+
+    def _run_with_plugins(self, plugins, returncode=0, stdout=None):
+        """Proc.run stub whose hyprctl plugin list answers with `plugins`."""
+        real = backend.proc.run
+
+        def run(argv, timeout=None, limit=None, env=None, cwd=None):
+            if tuple(argv[1:]) == ("plugin", "list", "-j"):
+                payload = json.dumps(plugins) if stdout is None else stdout
+                return backend.proc.Result(returncode, payload, "")
+            return self._fake_run(
+                argv, timeout=timeout, limit=limit, env=env, cwd=cwd
+            )
+
+        backend.proc.run = run
+        self.addCleanup(setattr, backend.proc, "run", real)
+
+    def test_hyprbars_probe_present_and_absent(self):
+        # present: parsed list with a supported hyprbars. absent: parsed list
+        # that genuinely does not report one (empty, another plugin, too old,
+        # or a version that cannot prove the key). Neither is unknown.
+        for plugins in (
+            [{"name": "hyprbars", "version": "1.0"}],
+            [{"name": "hyprbars", "version": "1.2.3"}],
+        ):
+            backend.proc.run = self._fake_run
+            self._run_with_plugins(plugins)
+            self.assertEqual(
+                backend.hyprbars_probe(),
+                (backend.HYPRBARS_PRESENT, ""),
+                f"plugins={plugins!r}",
+            )
+        for plugins in (
+            [],
+            [{"name": "other", "version": "1.0"}],
+            [{"name": "hyprbars", "version": "0.9"}],
+            [{"name": "hyprbars"}],
+            [{"name": "hyprbars", "version": "dev"}],
+        ):
+            backend.proc.run = self._fake_run
+            self._run_with_plugins(plugins)
+            self.assertEqual(
+                backend.hyprbars_probe(),
+                (backend.HYPRBARS_ABSENT, ""),
+                f"plugins={plugins!r}",
+            )
+
+    def test_hyprbars_probe_unknown_when_hyprctl_cannot_be_resolved(self):
+        # The security finding: a host whose trusted resolver has no hyprctl
+        # (e.g. /usr/bin owned by nobody) must be UNKNOWN, not absent. Collapsing
+        # it to absent silently drops the titlebar rule and the panel can paint
+        # in the bar band with no warning.
+        backend.CALLS.clear()
+        real = backend.proc.resolve
+
+        def resolve(name, *args, **kwargs):
+            return None if name == "hyprctl" else f"/usr/bin/{name}"
+
+        backend.proc.resolve = resolve
+        self.addCleanup(setattr, backend.proc, "resolve", real)
+        self.assertEqual(
+            backend.hyprbars_probe(),
+            (backend.HYPRBARS_UNKNOWN, "hyprctl unavailable"),
+        )
+        self.assertEqual(backend.CALLS, [], "an unresolved tool was never run")
+
+    def test_hyprbars_probe_unknown_when_the_query_or_payload_fails(self):
+        for returncode, stdout, reason in (
+            (1, "", "hyprctl failed"),
+            (0, "not json", "plugin list unreadable"),
+            (0, "{}", "plugin list unreadable"),
+            (0, json.dumps({"name": "hyprbars"}), "plugin list unreadable"),
+        ):
+            backend.proc.run = self._fake_run
+            self._run_with_plugins(
+                None, returncode=returncode, stdout=stdout
+            )
+            self.assertEqual(
+                backend.hyprbars_probe(),
+                (backend.HYPRBARS_UNKNOWN, reason),
+                f"rc={returncode} stdout={stdout!r}",
+            )
+
+    def test_hyprbars_probe_unknown_when_hyprctl_raises(self):
+        def run(argv, **kwargs):
+            raise OSError("exec failed")
+
+        backend.proc.run = run
+        self.addCleanup(setattr, backend.proc, "run", self._fake_run)
+        state, reason = backend.hyprbars_probe()
+        self.assertEqual(state, backend.HYPRBARS_UNKNOWN)
+        self.assertIn("hyprctl", reason)
+
+    def _install_capture(self, quiet=True):
+        output = io.StringIO()
+        errors = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            results = backend.install(quiet=quiet)
+        return results, output.getvalue(), errors.getvalue()
+
+    def test_install_present_writes_no_bar_and_reports_present(self):
+        self._run_with_plugins([{"name": "hyprbars", "version": "1.0"}])
+        results, output, errors = self._install_capture()
+        self.assertEqual(results["hyprbars"], backend.HYPRBARS_PRESENT)
+        self.assertIn(
+            '["hyprbars:no_bar"] = true',
+            backend.read_text(backend.RULES_PATH),
+        )
+        self.assertNotIn("titlebar rule not written", output)
+        self.assertNotIn("titlebar rule not written", errors)
+
+    def test_install_absent_writes_pre_hyprbars_body_without_a_warning(self):
+        self._run_with_plugins([])
+        results, output, errors = self._install_capture()
+        self.assertEqual(results["hyprbars"], backend.HYPRBARS_ABSENT)
+        self.assertEqual(
+            backend.read_text(backend.RULES_PATH),
+            backend.RULES_BODY_WITHOUT_HYPRBARS,
+        )
+        self.assertNotIn("titlebar rule not written", output)
+        self.assertNotIn("titlebar rule not written", errors)
+
+    def test_install_unknown_warns_on_stderr_and_keeps_stdout_json(self):
+        # Unknown must not be reported as absent, must not write the key, and
+        # must say why on stderr. The warning must not corrupt the JSON results
+        # document that install writes to stdout.
+        backend.proc.run = self._fake_run
+        real = backend.proc.resolve
+
+        def resolve(name, *args, **kwargs):
+            return None if name == "hyprctl" else f"/usr/bin/{name}"
+
+        backend.proc.resolve = resolve
+        self.addCleanup(setattr, backend.proc, "resolve", real)
+        results, output, errors = self._install_capture(quiet=False)
+        self.assertEqual(results["hyprbars"], backend.HYPRBARS_UNKNOWN)
+        self.assertEqual(
+            backend.read_text(backend.RULES_PATH),
+            backend.RULES_BODY_WITHOUT_HYPRBARS,
+        )
+        self.assertIn(
+            "hyprbars: unknown (hyprctl unavailable), titlebar rule not written",
+            errors,
+        )
+        self.assertNotIn("hyprbars: unknown", output)
+        self.assertEqual(json.loads(output)["hyprbars"], backend.HYPRBARS_UNKNOWN)
 
     def test_rules_body_reasserts_follow_mouse_after_omarchy_resets_it(self):
         # Regression: Omarchy's workspace-modes.lua caches input.follow_mouse
