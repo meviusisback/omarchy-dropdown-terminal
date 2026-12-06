@@ -518,7 +518,12 @@ def _locked(path):
 
 
 def atomic_write(path, content, mode=0o644):
-    """Write content to path atomically; preserve existing mode/ownership."""
+    """Write content to path atomically; preserve existing mode/ownership.
+
+    A symlink at `path` is REPLACED, not followed or refused. That is deliberate
+    for config files, but callers that need a no-follow guarantee (the unit file)
+    use install_unit's O_NOFOLLOW fd instead.
+    """
     _require_safe_write_target(path)
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
@@ -790,11 +795,32 @@ def _unit_ownership(path, ref, tail):
     return "owned", "owned"
 
 
+def _unit_runtime_state(ref):
+    """Read the loaded unit state without changing anything.
+
+    Returns (active, enabled, known). `known` is False when systemctl gave no
+    usable answer; callers must treat that as unverified, never as stopped.
+    """
+    active_res = _call("systemctl", "--user", "is-active", ref)
+    enabled_res = _call("systemctl", "--user", "is-enabled", ref)
+    active = active_res.stdout.strip()
+    enabled = enabled_res.stdout.strip()
+    known = True
+    if getattr(active_res, "timed_out", False) or active in ("", "unknown"):
+        known = False
+    if getattr(enabled_res, "timed_out", False) or enabled in ("", "unknown"):
+        known = False
+    if enabled == "not-found":
+        enabled = "disabled"
+    return active, enabled, known
+
+
 def _stop_unit(ref):
     """Stop and disable a user unit, waiting out Restart=on-failure.
 
     Returns (ok, steps): steps records what each systemctl call actually did, and
-    ok is False when a transition we needed (disable, reaching inactive) failed.
+    ok is False when a transition we needed (disable, reaching a known inactive
+    state) failed. A failed/timed-out `is-active` probe is unknown, not stopped.
     The kill is best-effort after the disable, so its result is reported but does
     not by itself fail the uninstall.
     """
@@ -803,8 +829,14 @@ def _stop_unit(ref):
         _call("systemctl", "--user", "disable", "--now", ref).returncode == 0
     )
     steps["stopped"] = False
+    steps["state"] = "unknown"
     for _ in range(20):
-        if _call("systemctl", "--user", "is-active", ref).stdout.strip() != "active":
+        probe = _call("systemctl", "--user", "is-active", ref)
+        state = probe.stdout.strip()
+        steps["state"] = state or "unknown"
+        if getattr(probe, "timed_out", False) or state in ("", "unknown"):
+            break
+        if state in ("inactive", "failed"):
             steps["stopped"] = True
             break
         time.sleep(0.25)
@@ -1116,6 +1148,12 @@ def enable_server():
     except ConfigUnreadable as exc:
         after_status, after_reason = "shadowed", str(exc)
     if after_status != "owned":
+        # This function runs after rules/hook/keybind were written. Do not leave
+        # a keybind that starts a unit we just refused.
+        try:
+            remove_block(BINDINGS_LUA, BIND_BEGIN, BIND_END)
+        except (ValueError, ConfigUnreadable, RuntimeError, OSError, SystemExit):
+            pass
         stop_ok, _steps = _stop_unit(UNIT_REF)
         if stop_ok:
             raise SystemExit(
@@ -1278,7 +1316,21 @@ def uninstall():
             results["unit"] = "incomplete: failed " + ", ".join(failed)
             failures.append("unit")
     elif unit_status == "absent":
-        results["unit"] = "absent"
+        # The file is gone, but systemd may still have the unit loaded (for
+        # example a retry after a failed first uninstall). Ask, without changing
+        # or deleting anything: an absent file is not ownership proof.
+        active, enabled, known = _unit_runtime_state(UNIT_REF)
+        if not known:
+            results["unit"] = "unknown: could not verify the loaded unit state"
+            failures.append("unit")
+        elif active == "active" or enabled in ("enabled", "enabled-runtime"):
+            results["unit"] = (
+                f"incomplete: loaded unit is {active or 'unknown'} / "
+                f"{enabled or 'unknown'}"
+            )
+            failures.append("unit")
+        else:
+            results["unit"] = f"absent (loaded state {active}/{enabled})"
     else:
         results["unit"] = (
             f"skipped: {unit_reason}; service state left unchanged"
@@ -1338,7 +1390,8 @@ def uninstall():
             failures.append("legacy_unit")
     finally:
         if unit_status in ("owned", "absent"):
-            _call("systemctl", "--user", "daemon-reload")
+            if _call("systemctl", "--user", "daemon-reload").returncode != 0:
+                failures.append("daemon-reload")
 
     # The lock file is deliberately NOT removed: unlinking a lock another process
     # may still hold would let a fresh process create a different inode and both

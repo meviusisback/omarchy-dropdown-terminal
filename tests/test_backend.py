@@ -133,6 +133,10 @@ class BackendTest(unittest.TestCase):
         FragmentPath naming the file being asked about. An empty FragmentPath is
         now unowned (absence of proof), not a pass.
         """
+        if "is-active" in argv:
+            return backend.proc.Result(3, "inactive\n", "")
+        if "is-enabled" in argv:
+            return backend.proc.Result(1, "disabled\n", "")
         if "show" in argv:
             ref = argv[-1]
             path = {
@@ -406,6 +410,26 @@ class BackendTest(unittest.TestCase):
             any("disable" in call and backend.UNIT_REF in call for call in calls),
             "a no-longer-matching unit was left enabled",
         )
+
+    def test_enable_removes_keybind_when_effective_unit_changes_after_start(self):
+        backend.install_unit("/usr/bin/foot")
+        backend.append_block(
+            backend.BINDINGS_LUA, backend.BIND_BEGIN, backend.bind_body(), backend.BIND_END
+        )
+        self.assertIn(backend.BIND_END, backend.read_text(backend.BINDINGS_LUA))
+
+        def run(argv, **kwargs):
+            if "enable" in argv:
+                os.unlink(backend.UNIT_DST_PATH)   # effective unit changed
+                return backend.proc.Result(0, "", "")
+            return self._fake_run(argv, **kwargs)
+
+        backend.proc.run = run
+        with self.assertRaises(SystemExit):
+            backend.enable_server()
+        content = backend.read_text(backend.BINDINGS_LUA) or ""
+        self.assertNotIn(backend.BIND_END, content)
+        self.assertNotIn(backend.BIND_BEGIN, content)
 
     def test_enable_reports_when_the_changed_unit_cannot_be_stopped(self):
         backend.install_unit("/usr/bin/foot")
@@ -856,6 +880,45 @@ class BackendTest(unittest.TestCase):
 
         self.assertEqual(results["unit"], "stopped+disabled")
         self.assertEqual(results["unit_file"], "removed")
+
+    def test_uninstall_fails_when_absent_unit_is_still_active(self):
+        # The file can be gone while systemd still has the unit loaded. A retry
+        # must ask, and must not report success or stop/delete an unproven unit.
+        def run(argv, **kwargs):
+            if "is-active" in argv:
+                return backend.proc.Result(0, "active\n", "")
+            if "is-enabled" in argv:
+                return backend.proc.Result(0, "enabled\n", "")
+            return self._fake_run(argv, **kwargs)
+
+        backend.proc.run = run
+        backend.CALLS.clear()
+        results = backend.uninstall()
+
+        self.assertTrue(results["incomplete"])
+        self.assertIn("active", results["unit"])
+        self.assertIn("enabled", results["unit"])
+        verbs = [argv[1:3] for argv in backend.CALLS if argv[0].endswith("systemctl")]
+        for forbidden in (["--user", "stop"], ["--user", "disable"]):
+            self.assertNotIn(forbidden, verbs, f"unproven unit state changed: {forbidden}")
+        self.assertFalse(os.path.lexists(backend.UNIT_DST_PATH))
+        with self.assertRaises(SystemExit) as caught:
+            backend.dispatch("uninstall")
+        self.assertEqual(caught.exception.code, 1)
+
+    def test_stop_unit_treats_a_failed_is_active_probe_as_unknown(self):
+        backend.install_unit("/usr/bin/foot")
+
+        def run(argv, **kwargs):
+            if "is-active" in argv:
+                return backend.proc.Result(1, "", "could not execute is-active")
+            return self._fake_run(argv, **kwargs)
+
+        backend.proc.run = run
+        ok, steps = backend._stop_unit(backend.UNIT_REF)
+        self.assertFalse(ok)
+        self.assertFalse(steps["stopped"])
+        self.assertEqual(steps["state"], "unknown")
 
     def test_uninstall_handles_a_masked_unit_without_traceback(self):
         # A /dev/null symlink at the unit path is not a regular file. Uninstall
@@ -1949,6 +2012,21 @@ class BackendTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as caught:
                 backend.require_config_dir()
         self.assertIn("XDG_CONFIG_HOME", str(caught.exception))
+
+    def test_uninstall_fails_when_daemon_reload_fails(self):
+        backend.install_unit("/usr/bin/foot")
+
+        def run(argv, **kwargs):
+            if "daemon-reload" in argv:
+                return backend.proc.Result(1, "", "daemon-reload failed")
+            return self._fake_run(argv, **kwargs)
+
+        backend.proc.run = run
+        results = backend.uninstall()
+
+        self.assertTrue(results["incomplete"])
+        self.assertIn("daemon-reload", results["errors"])
+        self.assertFalse(os.path.lexists(backend.UNIT_DST_PATH))
 
     def test_uninstall_reports_a_failed_owned_transition(self):
         backend.install_unit("/usr/bin/foot")

@@ -85,7 +85,7 @@ Everything runs in your own user session: no network access, no root, and no sys
 Verify with:
 
 ```bash
-python3 tests/test_backend.py        # 102 - config writes, keybind refresh, idempotency, ownership + tool resolution
+python3 tests/test_backend.py        # 106 - config writes, keybind refresh, idempotency, ownership + tool resolution
 python3 tests/test_proc.py           # 21 - trusted-path resolver, bounded output, timeouts
 python3 tests/test_focus_watcher.py  # 41 - event state machine, path validation, state file, socket
 ```
