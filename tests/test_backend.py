@@ -920,6 +920,23 @@ class BackendTest(unittest.TestCase):
         self.assertFalse(steps["stopped"])
         self.assertEqual(steps["state"], "unknown")
 
+    def test_uninstall_refuses_a_non_mask_symlink_at_another_config_path(self):
+        # Only the /dev/null symlink at the unit path is a mask. A symlink to a
+        # non-regular file at another config path must still be refused.
+        os.makedirs(backend.HYPRLAND_DIR, exist_ok=True)
+        os.symlink(os.devnull, backend.RULES_PATH)
+        backend.CALLS.clear()
+        with self.assertRaises(backend.ConfigUnreadable):
+            backend.uninstall()
+        self.assertEqual(backend.CALLS, [], "systemd ran before the config check")
+
+    def test_uninstall_refuses_a_character_device_at_another_config_path(self):
+        backend.CALLS.clear()
+        with unittest.mock.patch.object(backend, "RULES_PATH", os.devnull):
+            with self.assertRaises(backend.ConfigUnreadable):
+                backend.uninstall()
+        self.assertEqual(backend.CALLS, [], "systemd ran before the config check")
+
     def test_uninstall_handles_a_masked_unit_without_traceback(self):
         # A /dev/null symlink at the unit path is not a regular file. Uninstall
         # must report it as skipped, not raise ConfigUnreadable out of preflight.
