@@ -1598,6 +1598,13 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(
             run_case([bar(1, 0, 30), bar(2, 1440, 40)], second), 40 + 1440
         )
+        # A vertical (left/right) bar is not a top inset.
+        self.assertEqual(run_case([bar(1, 0, 1440, w=30)], top), 0)
+        # Scale and transform only affect the physical-to-logical X math; layer
+        # geometry and Y are already logical, so the inset is not divided again.
+        scaled = {"id": 3, "x": 0, "y": 0, "width": 1800, "height": 1800,
+                  "scale": 1.25, "transform": 1}
+        self.assertEqual(run_case([bar(3, 0, 40)], scaled), 40)
         # bar-off wins over a stale on-screen layer: no permanent gap when hidden.
         self.assertEqual(run_case([bar(1, 0, 30)], top, flagged=True), 0)
 
