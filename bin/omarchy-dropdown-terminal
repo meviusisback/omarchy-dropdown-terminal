@@ -131,8 +131,8 @@ resolve_tools() {
     close)       wanted="hyprctl python3 sleep" ;;
     kill)        wanted="systemctl" ;;
     status)      wanted="python3" ;;
-    install)     wanted="foot hyprctl python3 systemctl mkdir ln" ;;
-    uninstall)   wanted="hyprctl python3 systemctl rm" ;;
+    install)     wanted="foot hyprctl python3 mkdir ln" ;;
+    uninstall)   wanted="hyprctl python3 rm" ;;
     watcher)     wanted="python3" ;;
     state-path)  wanted="python3" ;;
     socket-path) wanted="python3" ;;
@@ -681,38 +681,72 @@ do_install() {
   # Everything the plugin cannot do for itself: config edits + the user unit.
   # The ~/.local/bin link comes FIRST: the keybind the backend writes points at it,
   # and an absolute path that does not exist would make SUPER+U a silent no-op.
-  local home_dir local_bin
+  local home_dir local_bin link_target launcher_target="" linked=0
   home_dir="$(validate_home)"
   local_bin="$home_dir/.local/bin/omarchy-dropdown-terminal"
   [ "$SELF" != "$local_bin" ] || die "refusing to link $local_bin to itself (run the installer from the plugin directory, not through ~/.local/bin)"
-  [ -e "$local_bin" ] && [ ! -L "$local_bin" ] && die "$local_bin exists and is not a symlink"
   "$MKDIR" -p "$home_dir/.local/bin" || die "cannot create $home_dir/.local/bin"
-  "$LN" -sfn "$SELF" "$local_bin" || die "cannot link $local_bin"
-  [ -x "$local_bin" ] || die "$local_bin is not executable after linking"
+  if [ -L "$local_bin" ]; then
+    link_target="$("$READLINK_BIN" -f -- "$local_bin" 2>/dev/null)" || link_target=""
+    if [ -z "$link_target" ]; then
+      # A stale link (the plugin directory moved) must not be preserved while
+      # install reports success: the keybind would point at a missing path.
+      link_target="$("$READLINK_BIN" -- "$local_bin" 2>/dev/null)" || link_target=""
+      die "$local_bin is a dangling symlink (-> ${link_target:-unknown}); remove it or repoint it at $SELF, then re-run install"
+    fi
+    if [ "$link_target" = "$SELF" ]; then
+      "$LN" -sfn "$SELF" "$local_bin" || die "cannot link $local_bin"
+      linked=1
+    else
+      launcher_target="$link_target"
+      msg "Left $local_bin in place (points to $link_target, not this plugin's launcher)."
+    fi
+  elif [ -e "$local_bin" ]; then
+    launcher_target="$local_bin"
+    msg "Left $local_bin in place (a regular file, not a symlink installed by this plugin)."
+  else
+    "$LN" -sfn "$SELF" "$local_bin" || die "cannot link $local_bin"
+    linked=1
+  fi
+  if [ "$linked" = 1 ]; then
+    [ -x "$local_bin" ] || die "$local_bin is not executable after linking"
+  fi
   "$PYTHON" -I -E -S -c "import py_compile,sys; py_compile.compile(sys.argv[1], doraise=True)" "$BACKEND" \
     || die "backend failed to compile"
   run_backend install
-  "$SYSTEMCTL" --user daemon-reload
-  "$SYSTEMCTL" --user enable --now "$UNIT"
   "$HYPRCTL" reload
-  msg "Installed. Press SUPER + U to drop the terminal."
+  if [ "$linked" = 1 ]; then
+    msg "Installed. Press SUPER + U to drop the terminal."
+  else
+    msg "Plugin installed, but the launcher was preserved: SUPER + U will run $launcher_target, not this plugin."
+  fi
   msg "Bar widget: $PLUGIN_ID (enable via omarchy plugin enable)."
   msg "Uninstall any time with: omarchy-dropdown-terminal uninstall"
 }
 
 do_uninstall() {
-  local home_dir local_bin
+  local home_dir local_bin link_target backend_status=0
   home_dir="$(validate_home)"
   local_bin="$home_dir/.local/bin/omarchy-dropdown-terminal"
-  run_backend uninstall
-  "$SYSTEMCTL" --user daemon-reload
+  # A failed unit transition must not strand the rest of the cleanup: keep the
+  # launcher removal and reload, report the backend failure, then exit non-zero.
+  run_backend uninstall || backend_status=$?
   if [ -L "$local_bin" ]; then
-    "$RM" -f "$local_bin"
+    link_target="$("$READLINK_BIN" -f -- "$local_bin" 2>/dev/null)" || link_target=""
+    if [ -n "$link_target" ] && [ "$link_target" = "$SELF" ]; then
+      "$RM" -f "$local_bin"
+    else
+      msg "Left $local_bin in place (points to ${link_target:-an unresolvable target}, not this plugin's launcher)."
+    fi
   else
     msg "Left $local_bin in place (not a symlink installed by this plugin)."
   fi
   "$HYPRCTL" reload
-  msg "Uninstalled (keybind, rules, unit, server all removed)."
+  if [ "$backend_status" -ne 0 ]; then
+    msg "Uninstall incomplete (a plugin-owned unit could not be changed); see the errors above."
+    return "$backend_status"
+  fi
+  msg "Uninstalled (keybind, rules, and any plugin-owned unit removed)."
 }
 
 do_state_path() {
