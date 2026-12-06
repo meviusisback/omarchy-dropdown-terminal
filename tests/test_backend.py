@@ -1415,7 +1415,10 @@ class BackendTest(unittest.TestCase):
         self.assertIn("hl.get_layers()", cli)
         self.assertIn('l.namespace == \\"omarchy-bar\\"', cli)
         self.assertIn("l.monitor.id == m.id", cli)
+        self.assertIn("l.y is GLOBAL in Hyprland's layer list", cli)
         self.assertIn("local bottom = l.y + l.h - m.y", cli)
+        self.assertIn("ipairs error here", cli)
+        self.assertIn("panel monitor scale is", cli)
         self.assertIn("/.local/state/omarchy/toggles/bar-off", cli)
         # target selection: class AND the plugin's own special workspace, so a
         # client-spoofed class alone can never pick a foreign window
@@ -1543,7 +1546,7 @@ class BackendTest(unittest.TestCase):
                 return "true" if value else "false"
             return json.dumps(value)
 
-        def run_case(layers, monitor, flagged=False):
+        def run_case(layers, monitor, flagged=False, expect_error=False):
             win = {
                 "class": "org.omarchy.dropdown-terminal",
                 "workspace": {"name": "special:dropdown"},
@@ -1572,6 +1575,12 @@ class BackendTest(unittest.TestCase):
                 input=prelude + script + "\nprint('Y=' .. tostring(win.at.y))\n",
                 capture_output=True, text=True, timeout=20, env=env,
             )
+            if expect_error:
+                self.assertNotEqual(
+                    completed.returncode, 0,
+                    "a non-positive scale was divided instead of refused",
+                )
+                return completed.stderr
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertIn("Y=", completed.stdout, completed.stderr)
             return int(completed.stdout.rsplit("Y=", 1)[1].strip())
@@ -1605,8 +1614,24 @@ class BackendTest(unittest.TestCase):
         scaled = {"id": 3, "x": 0, "y": 0, "width": 1800, "height": 1800,
                   "scale": 1.25, "transform": 1}
         self.assertEqual(run_case([bar(3, 0, 40)], scaled), 40)
-        # bar-off wins over a stale on-screen layer: no permanent gap when hidden.
-        self.assertEqual(run_case([bar(1, 0, 30)], top, flagged=True), 0)
+        # A stale bar-off flag must NOT override a visible bar: the live layer
+        # wins, so the panel still sits below the bar instead of clipping at 0.
+        self.assertEqual(
+            run_case([bar(1, 0, 30)], top, flagged=True),
+            30,
+            "a stale bar-off flag over a visible bar put the panel at y=0",
+        )
+        # With no layer at all, the flag is the only evidence: toggled off means
+        # no reserved strip, so no permanent gap.
+        self.assertEqual(run_case([], top, flagged=True), 0)
+        # A zero/negative monitor scale must be refused by name, not divided.
+        broken_scale = {"id": 4, "x": 0, "y": 0, "width": 2560, "height": 1440,
+                        "scale": 0, "transform": 0}
+        err = run_case([bar(4, 0, 30)], broken_scale, expect_error=True)
+        self.assertIn("panel monitor scale is 0", err)
+        negative_scale = dict(broken_scale, scale=-1)
+        err = run_case([bar(4, 0, 30)], negative_scale, expect_error=True)
+        self.assertIn("panel monitor scale is -1", err)
 
     def test_reposition_refuses_non_numeric_geometry_constants(self):
         # The geometry constants are spliced into Lua source that hyprctl eval

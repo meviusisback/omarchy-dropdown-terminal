@@ -480,9 +480,10 @@ end" 2>&1)" || true
 # theme. It reads the live omarchy-bar layer from hl.get_layers() on the panel's
 # own monitor: a top bar's bottom edge is the inset. A hidden bar is parked
 # above the top edge by its whole thickness (Bar.qml), so it yields 0 rather
-# than a permanent gap, and the bar-off toggle is honoured for the same reason;
-# a bar on another edge contributes no top inset. Only when no bar layer can be
-# found is PANEL_TOP_FALLBACK used. The rule's values are MONITOR-LOCAL and
+# than a permanent gap; a bar on another edge contributes no top inset. Only
+# when no bar layer can be found does the bar-off flag decide between 0 and
+# PANEL_TOP_FALLBACK - a stale flag must never override a visible layer. The
+# rule's values are MONITOR-LOCAL and
 # Hyprland adds the monitor origin when it applies them
 # (windowGeometry = COMPUTED + MONITOR_POS), while `t.at` and a non-relative
 # hl.dsp.window.move({x, y}) are GLOBAL - so the Lua adds m.x/m.y itself and
@@ -534,13 +535,16 @@ if t and t.monitor then
       end
     end
   end
-  if hidden then
-    top = 0
-  elseif hl.get_layers then
+  if hl.get_layers then
     local found = false
+    -- A present get_layers that returns nil makes ipairs error here; that aborts
+    -- this eval and the caller reports it through the out ~= "ok" path (loud),
+    -- rather than silently falling back to the constant.
     for _, l in ipairs(hl.get_layers()) do
       if l.namespace == \"omarchy-bar\" and l.monitor and l.monitor.id == m.id then
         found = true
+        -- l.y is GLOBAL in Hyprland's layer list, like the window's at.y; the
+        -- monitor origin must be subtracted to get this monitor's top edge.
         local bottom = l.y + l.h - m.y
         if bottom <= 0 then
           top = 0
@@ -553,8 +557,16 @@ if t and t.monitor then
       end
     end
     if not found then
-      top = ${PANEL_TOP_FALLBACK}
+      -- Only with no live bar layer does the toggle flag decide: a stale flag
+      -- must not override a visible bar (that would clip the panel), while a
+      -- bar hidden by unmapping instead of parking should leave no gap.
+      top = hidden and 0 or ${PANEL_TOP_FALLBACK}
     end
+  else
+    top = hidden and 0 or ${PANEL_TOP_FALLBACK}
+  end
+  if not m.scale or m.scale <= 0 then
+    error(\"panel monitor scale is \" .. tostring(m.scale) .. \"; refusing to divide\")
   end
   local raw = (((m.transform % 2) == 1) and m.height or m.width) / m.scale
   local logical = math.floor(raw + 0.5)
