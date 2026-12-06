@@ -775,6 +775,8 @@ def _unit_ownership(path, ref, tail):
     site's generation AND systemd resolving the name to this file. Any doubt
     means unowned: callers then leave both the file and the service state alone.
     """
+    if _is_devnull_symlink(path):
+        return "foreign", "not ours, leaving in place"
     text = read_text(path)
     if text is None:
         return "absent", "unit file is absent"
@@ -1114,10 +1116,15 @@ def enable_server():
     except ConfigUnreadable as exc:
         after_status, after_reason = "shadowed", str(exc)
     if after_status != "owned":
-        _stop_unit(UNIT_REF)
+        stop_ok, _steps = _stop_unit(UNIT_REF)
+        if stop_ok:
+            raise SystemExit(
+                f"refusing to keep {UNIT_REF} enabled: the effective unit changed "
+                f"after start ({after_reason})"
+            )
         raise SystemExit(
-            f"refusing to keep {UNIT_REF} enabled: the effective unit changed "
-            f"after start ({after_reason})"
+            f"{UNIT_REF} is still enabled: the effective unit changed after start "
+            f"({after_reason}) and it could not be stopped"
         )
 
 
@@ -1210,7 +1217,10 @@ def install(quiet=False):
     #    new unit over a still-running old socket would be a false success.
     if not _remove_legacy_unit(results):
         raise SystemExit(
-            "could not stop/remove the 0.1.x legacy unit; refusing to enable the new one"
+            "refusing to enable the new unit: the 0.1.x legacy unit was either "
+            "not safely stopped/removed, or systemd resolves that name to a "
+            "different file this plugin left alone "
+            f"({results.get('legacy_unit', 'unknown')})"
         )
     install_unit(tools["foot"])
     enable_server()
@@ -1230,6 +1240,7 @@ def uninstall():
     # unreadable file - or an XDG_CONFIG_HOME that fails validation at write time -
     # must not leave the unit disabled with our blocks still installed.
     require_config_dir()
+    masked_path = _is_devnull_symlink(UNIT_DST_PATH)
     for path in (
         UNIT_DST_PATH,
         LEGACY_UNIT_DST_PATH,
@@ -1240,6 +1251,8 @@ def uninstall():
         LEGACY_UNIT_DST_PATH + BACKUP_SUFFIX,
         RULES_PATH + BACKUP_SUFFIX,
     ):
+        if path == UNIT_DST_PATH and masked_path:
+            continue
         read_text(path)
 
     # 1. Prove ownership BEFORE any service-state change. A same-name unit the

@@ -407,6 +407,27 @@ class BackendTest(unittest.TestCase):
             "a no-longer-matching unit was left enabled",
         )
 
+    def test_enable_reports_when_the_changed_unit_cannot_be_stopped(self):
+        backend.install_unit("/usr/bin/foot")
+
+        def run(argv, **kwargs):
+            if "enable" in argv:
+                os.unlink(backend.UNIT_DST_PATH)   # effective unit changed
+                return backend.proc.Result(0, "", "")
+            if "disable" in argv:
+                return backend.proc.Result(1, "", "disable failed")
+            return self._fake_run(argv, **kwargs)
+
+        backend.proc.run = run
+        backend.CALLS.clear()
+        with self.assertRaises(SystemExit) as caught:
+            backend.enable_server()
+        message = str(caught.exception)
+        self.assertIn("still enabled", message)
+        self.assertIn("could not be stopped", message)
+        calls = [" ".join(argv) for argv in backend.CALLS]
+        self.assertTrue(any("disable" in call and backend.UNIT_REF in call for call in calls))
+
     def test_enable_refuses_a_masked_unit(self):
         os.makedirs(backend.SYSTEMD_USER_DIR, exist_ok=True)
         os.symlink(os.devnull, backend.UNIT_DST_PATH)
@@ -459,6 +480,33 @@ class BackendTest(unittest.TestCase):
         self.assertFalse(
             any("enable" in call and backend.UNIT_REF in call for call in calls),
             "the new unit was enabled while the legacy instance still ran",
+        )
+
+    def test_install_reports_a_shadowed_legacy_template_as_left_alone(self):
+        os.makedirs(backend.SYSTEMD_USER_DIR, exist_ok=True)
+        backend.atomic_write(
+            backend.LEGACY_UNIT_DST_PATH, legacy_unit_body("/usr/bin/foot")
+        )
+        shadow = os.path.join(SANDBOX, "shadow-legacy", backend.LEGACY_UNIT_SRC_NAME)
+
+        def run(argv, **kwargs):
+            if "show" in argv and backend.LEGACY_UNIT_REF in argv:
+                return backend.proc.Result(
+                    0, f"FragmentPath={shadow}\nDropInPaths=\n", ""
+                )
+            return self._fake_run(argv, **kwargs)
+
+        backend.proc.run = run
+        backend.CALLS.clear()
+        with self.assertRaises(SystemExit) as caught:
+            backend.install(quiet=True)
+        message = str(caught.exception)
+        self.assertIn("left alone", message)
+        self.assertIn("legacy", message)
+        calls = [" ".join(argv) for argv in backend.CALLS]
+        self.assertFalse(
+            any("enable" in call and backend.UNIT_REF in call for call in calls),
+            "the new unit was enabled over a shadowed legacy name",
         )
 
     def test_install_refuses_to_enable_when_systemd_loads_another_unit(self):
@@ -808,6 +856,22 @@ class BackendTest(unittest.TestCase):
 
         self.assertEqual(results["unit"], "stopped+disabled")
         self.assertEqual(results["unit_file"], "removed")
+
+    def test_uninstall_handles_a_masked_unit_without_traceback(self):
+        # A /dev/null symlink at the unit path is not a regular file. Uninstall
+        # must report it as skipped, not raise ConfigUnreadable out of preflight.
+        os.makedirs(backend.SYSTEMD_USER_DIR, exist_ok=True)
+        os.symlink(os.devnull, backend.UNIT_DST_PATH)
+        backend.CALLS.clear()
+        results = backend.uninstall()
+
+        self.assertTrue(results["unit"].startswith("skipped"))
+        self.assertTrue(results["unit_file"].startswith("skipped"))
+        self.assertFalse(results["incomplete"])
+        self.assertTrue(backend._is_devnull_symlink(backend.UNIT_DST_PATH))
+        verbs = [argv[1:3] for argv in backend.CALLS if argv[0].endswith("systemctl")]
+        for forbidden in (["--user", "stop"], ["--user", "disable"]):
+            self.assertNotIn(forbidden, verbs, f"masked unit state changed: {forbidden}")
 
     def test_uninstall_does_not_mask_and_succeeds_when_mask_would_fail(self):
         # Real `systemctl mask` fails because the unit file occupies the mask
