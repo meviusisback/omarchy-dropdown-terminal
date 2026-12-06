@@ -131,7 +131,7 @@ resolve_tools() {
     close)       wanted="hyprctl python3 sleep" ;;
     kill)        wanted="systemctl" ;;
     status)      wanted="python3" ;;
-    install)     wanted="foot hyprctl python3 systemctl mkdir ln" ;;
+    install)     wanted="foot hyprctl python3 mkdir ln" ;;
     uninstall)   wanted="hyprctl python3 rm" ;;
     watcher)     wanted="python3" ;;
     state-path)  wanted="python3" ;;
@@ -714,8 +714,6 @@ do_install() {
   "$PYTHON" -I -E -S -c "import py_compile,sys; py_compile.compile(sys.argv[1], doraise=True)" "$BACKEND" \
     || die "backend failed to compile"
   run_backend install
-  "$SYSTEMCTL" --user daemon-reload
-  "$SYSTEMCTL" --user enable --now "$UNIT"
   "$HYPRCTL" reload
   if [ "$linked" = 1 ]; then
     msg "Installed. Press SUPER + U to drop the terminal."

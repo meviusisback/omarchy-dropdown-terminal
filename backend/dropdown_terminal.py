@@ -188,6 +188,8 @@ WINDOW_RE = re.compile(r"\A0x[0-9a-fA-F]{1,32}\Z")
 DROPIN_EXEC_OVERRIDE_RE = re.compile(
     r"(?m)^\s*Exec(?:Start(?:Pre|Post)?|Stop(?:Post)?|Reload|Condition)\s*="
 )
+# Environment changes can move the server's endpoint without touching ExecStart.
+DROPIN_ENV_OVERRIDE_RE = re.compile(r"(?m)^\s*Environment(?:File)?\s*=")
 
 HYPRLAND_DIR = os.path.join(_validated_config_dir(), "hypr")
 RULES_PATH = os.path.join(HYPRLAND_DIR, "dropdown-terminal.lua")
@@ -652,6 +654,20 @@ def _remove_unit_file(path, key, results):
     return True
 
 
+def _is_devnull_symlink(path):
+    """Whether `path` is a systemd mask (`<unit> -> /dev/null`)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat_module.S_ISLNK(st.st_mode):
+        return False
+    try:
+        return os.path.realpath(path) == os.path.realpath(os.devnull)
+    except OSError:      # pragma: no cover - realpath only fails on weird cycles
+        return False
+
+
 def _split_systemd_paths(value):
     """Split a systemd list property without breaking paths that contain spaces.
 
@@ -740,8 +756,11 @@ def _systemd_reports_our_unit(ref, path):
             return False, f"drop-in {dropin} is unreadable: {exc}"
         if dropin_text is None:
             return False, f"drop-in {dropin} is missing"
-        if DROPIN_EXEC_OVERRIDE_RE.search(dropin_text):
-            return False, f"drop-in {dropin} overrides an Exec directive"
+        if (
+            DROPIN_EXEC_OVERRIDE_RE.search(dropin_text)
+            or DROPIN_ENV_OVERRIDE_RE.search(dropin_text)
+        ):
+            return False, f"drop-in {dropin} overrides an Exec/Environment directive"
     if not fragment:
         return False, "systemd reported no loaded unit file"
     if os.path.realpath(fragment) != os.path.realpath(path):
@@ -958,6 +977,25 @@ def check_keybind_conflict():
     return None
 
 
+def _clear_stale_mask():
+    """Best-effort removal of a <=0.1.8 uninstall mask at our unit path.
+
+    Those releases could leave `<unit> -> /dev/null` behind. A mask there makes
+    the next `enable --now` fail even after the unit file is written, so clear it
+    with `systemctl --user unmask` and require the path to be usable afterwards.
+    """
+    if not _is_devnull_symlink(UNIT_DST_PATH):
+        return
+    print(f"clearing stale systemd mask at {UNIT_DST_PATH}", file=sys.stderr)
+    _call("systemctl", "--user", "unmask", UNIT_REF)
+    if _is_devnull_symlink(UNIT_DST_PATH):
+        raise SystemExit(
+            f"refusing to install: {UNIT_DST_PATH} is a systemd mask that could "
+            "not be cleared; run `systemctl --user unmask "
+            f"{UNIT_REF}` and retry"
+        )
+
+
 def _require_installable_unit():
     """Refuse to overwrite a unit this plugin cannot prove it owns.
 
@@ -975,12 +1013,14 @@ def _require_installable_unit():
 
 
 def install_unit(foot=None):
-    """Write the plugin-owned foot server unit.
+    """Write the plugin-owned foot server unit from one proved inode.
 
     `install()` proves ownership once, before its first config write; this
-    function is reached only after that check. It backs up any existing file that
-    is not byte-identical to the new body, including our own unit with a different
-    resolved foot path.
+    function is reached only after that check. It holds an O_NOFOLLOW fd on the
+    existing file, reads and backs up THAT inode, re-proves the path still points
+    at it, and only then replaces it. A user-writable unit directory cannot be
+    fully race-free against another process of the same user, but a swap between
+    the backup and the replace is detected instead of destroying an unbacked file.
     """
     if foot is None:
         foot = proc.resolve("foot")
@@ -988,13 +1028,60 @@ def install_unit(foot=None):
         raise SystemExit("cannot install the foot server unit: no trusted foot binary")
     os.makedirs(SYSTEMD_USER_DIR, exist_ok=True)
     new_text = unit_body(foot)
-    existing = read_text(UNIT_DST_PATH)
-    if existing is not None and existing != new_text:
-        # atomic_write (mkstemp + replace) rather than open(..., "wb"): a plantable
-        # symlink at the backup path must be replaced, not followed to a file of
-        # someone else's choosing. read_text already bounded and validated the source.
-        _backup_existing(UNIT_DST_PATH, existing)
-    atomic_write(UNIT_DST_PATH, new_text)
+    fd = None
+    source_stat = None
+    existing = None
+    try:
+        try:
+            fd = os.open(UNIT_DST_PATH, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise SystemExit(
+                f"refusing to replace {UNIT_DST_PATH}: {exc}"
+            ) from exc
+        if fd is not None:
+            source_stat = os.fstat(fd)
+            if not stat_module.S_ISREG(source_stat.st_mode):
+                raise SystemExit(
+                    f"refusing to replace {UNIT_DST_PATH}: not a regular file"
+                )
+            chunks = []
+            total = 0
+            while total <= MAX_CONFIG_BYTES:
+                chunk = os.read(fd, min(65536, MAX_CONFIG_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > MAX_CONFIG_BYTES:
+                raise SystemExit(
+                    f"refusing to replace {UNIT_DST_PATH}: file is too large"
+                )
+            existing = b"".join(chunks).decode("utf-8", "replace")
+        if existing is not None and existing != new_text:
+            # atomic_write (mkstemp + replace) rather than open(..., "wb"): a
+            # plantable symlink at the backup path must be replaced, not followed
+            # to a file of someone else's choosing. `existing` came from the fd.
+            _backup_existing(UNIT_DST_PATH, existing)
+        if source_stat is not None:
+            try:
+                current = os.lstat(UNIT_DST_PATH)
+            except FileNotFoundError as exc:
+                raise SystemExit(
+                    f"refusing to replace {UNIT_DST_PATH}: file disappeared during install"
+                ) from exc
+            if (current.st_dev, current.st_ino) != (
+                source_stat.st_dev,
+                source_stat.st_ino,
+            ):
+                raise SystemExit(
+                    f"refusing to replace {UNIT_DST_PATH}: file changed during install"
+                )
+        atomic_write(UNIT_DST_PATH, new_text)
+    finally:
+        if fd is not None:
+            os.close(fd)
     result = _call("systemctl", "--user", "daemon-reload")
     if result.returncode != 0:
         raise SystemExit("could not reload systemd after writing the plugin unit")
@@ -1002,17 +1089,36 @@ def install_unit(foot=None):
 
 
 def enable_server():
-    """Enable + start the dropdown foot server instance.
+    """Enable + start the dropdown foot server instance, then verify it again.
 
     Refuse unless systemd resolves the unit name to the file this install just
-    wrote; otherwise a higher-precedence same-name unit would be the one started.
+    wrote and that file is still ours, so a higher-precedence same-name unit or a
+    mask is not silently the one started. A user-writable unit directory cannot
+    be race-free against another process of the same user; checking before and
+    after the enable narrows that window rather than claiming it is safe.
     """
+    if _is_devnull_symlink(UNIT_DST_PATH):
+        raise SystemExit(
+            f"refusing to enable {UNIT_REF}: {UNIT_DST_PATH} is a systemd mask"
+        )
     ok, reason = _systemd_reports_our_unit(UNIT_REF, UNIT_DST_PATH)
     if not ok:
         raise SystemExit(f"refusing to enable {UNIT_REF}: {reason}")
     result = _call("systemctl", "--user", "enable", "--now", UNIT_REF)
     if result.returncode != 0:
         raise SystemExit(f"could not enable {UNIT_REF}")
+    try:
+        after_status, after_reason = _unit_ownership(
+            UNIT_DST_PATH, UNIT_REF, CURRENT_UNIT_EXEC_TAIL
+        )
+    except ConfigUnreadable as exc:
+        after_status, after_reason = "shadowed", str(exc)
+    if after_status != "owned":
+        _stop_unit(UNIT_REF)
+        raise SystemExit(
+            f"refusing to keep {UNIT_REF} enabled: the effective unit changed "
+            f"after start ({after_reason})"
+        )
 
 
 def install(quiet=False):
@@ -1024,6 +1130,7 @@ def install(quiet=False):
     #     nothing half-applied - including this plugin's own rules file, which used to
     #     be written before the check. The keybind body is built here too, so a HOME
     #     that cannot be written into a keybind aborts before the first write.
+    masked_path = _is_devnull_symlink(UNIT_DST_PATH)
     for path in (
         UNIT_DST_PATH,
         LEGACY_UNIT_DST_PATH,
@@ -1034,6 +1141,8 @@ def install(quiet=False):
         LEGACY_UNIT_DST_PATH + BACKUP_SUFFIX,
         RULES_PATH + BACKUP_SUFFIX,
     ):
+        if path == UNIT_DST_PATH and masked_path:
+            continue
         read_text(path)
     require_config_dir()
     bind_body()
@@ -1054,8 +1163,10 @@ def install(quiet=False):
         )
     results["tools"] = tools
 
-    # Prove the unit target is ours before the first config write: a foreign or
-    # shadowed same-name unit must abort install without a half-installed config.
+    # Clear a stale <=0.1.8 mask, then prove the unit target is ours before the
+    # first config write: a foreign or shadowed same-name unit must abort install
+    # without a half-installed config.
+    _clear_stale_mask()
     _require_installable_unit()
 
     # 1. Hyprland rules file (always regenerated, marker-checked). A foreign file
@@ -1197,15 +1308,13 @@ def uninstall():
         # 3. Remove the plugin unit and the 0.1.x shared template, each only when
         #    ownership is proven, restoring any displaced original. An unowned or
         #    shadowed unit file is left in place along with its service state.
-        if unit_status in ("owned", "absent") and unit_state_ok:
+        if unit_status in ("owned", "absent"):
             try:
                 if not _remove_unit_file(UNIT_DST_PATH, "unit_file", results):
                     failures.append("unit_file")
             except (OSError, ValueError, ConfigUnreadable, SystemExit) as exc:
                 results["unit_file"] = f"skipped: {exc}"
                 failures.append("unit_file")
-        elif unit_status == "owned":
-            results["unit_file"] = "skipped: unit state change failed, leaving in place"
         else:
             results["unit_file"] = f"skipped: {unit_reason}"
         try:

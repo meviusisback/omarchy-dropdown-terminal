@@ -338,6 +338,88 @@ class BackendTest(unittest.TestCase):
         self.assertFalse(os.path.exists(backend.RULES_PATH))
         self.assertFalse(os.path.exists(backend.BINDINGS_LUA))
 
+    def test_install_clears_a_stale_systemd_mask(self):
+        # <=0.1.8 uninstall could leave <unit> -> /dev/null behind. The next
+        # install must clear it (or report), otherwise enable fails silently.
+        os.makedirs(backend.SYSTEMD_USER_DIR, exist_ok=True)
+        os.symlink(os.devnull, backend.UNIT_DST_PATH)
+
+        def run(argv, **kwargs):
+            if "unmask" in argv and backend._is_devnull_symlink(backend.UNIT_DST_PATH):
+                os.unlink(backend.UNIT_DST_PATH)
+            return self._fake_run(argv, **kwargs)
+
+        backend.proc.run = run
+        backend.CALLS.clear()
+        results = backend.install(quiet=True)
+
+        self.assertFalse(backend._is_devnull_symlink(backend.UNIT_DST_PATH))
+        self.assertEqual(
+            backend.read_text(backend.UNIT_DST_PATH),
+            backend.unit_body("/usr/bin/foot"),
+        )
+        calls = [" ".join(argv) for argv in backend.CALLS]
+        self.assertTrue(any("unmask" in call and backend.UNIT_REF in call for call in calls))
+        self.assertTrue(any("enable" in call and backend.UNIT_REF in call for call in calls))
+
+    def test_install_unit_detects_a_file_swapped_during_backup(self):
+        # The backed-up inode and the replaced path must be the same file.
+        os.makedirs(backend.SYSTEMD_USER_DIR, exist_ok=True)
+        old = backend.unit_body("/opt/old/foot")
+        backend.atomic_write(backend.UNIT_DST_PATH, old)
+        real_backup = backend._backup_existing
+
+        def swap(path, content=None):
+            real_backup(path, content)
+            backend.atomic_write(path, "# swapped during backup\n")
+
+        backend._backup_existing = swap
+        try:
+            with self.assertRaises(SystemExit) as caught:
+                backend.install_unit("/usr/bin/foot")
+        finally:
+            backend._backup_existing = real_backup
+        self.assertIn("file changed during install", str(caught.exception))
+        self.assertEqual(
+            backend.read_text(backend.UNIT_DST_PATH), "# swapped during backup\n"
+        )
+        self.assertEqual(
+            backend.read_text(backend.UNIT_DST_PATH + backend.BACKUP_SUFFIX), old
+        )
+
+    def test_enable_disables_when_the_effective_unit_changes_after_start(self):
+        backend.install_unit("/usr/bin/foot")
+
+        def run(argv, **kwargs):
+            if "enable" in argv:
+                os.unlink(backend.UNIT_DST_PATH)   # effective unit changed
+                return backend.proc.Result(0, "", "")
+            return self._fake_run(argv, **kwargs)
+
+        backend.proc.run = run
+        backend.CALLS.clear()
+        with self.assertRaises(SystemExit) as caught:
+            backend.enable_server()
+        self.assertIn("effective unit changed", str(caught.exception))
+        calls = [" ".join(argv) for argv in backend.CALLS]
+        self.assertTrue(
+            any("disable" in call and backend.UNIT_REF in call for call in calls),
+            "a no-longer-matching unit was left enabled",
+        )
+
+    def test_enable_refuses_a_masked_unit(self):
+        os.makedirs(backend.SYSTEMD_USER_DIR, exist_ok=True)
+        os.symlink(os.devnull, backend.UNIT_DST_PATH)
+        backend.CALLS.clear()
+        with self.assertRaises(SystemExit) as caught:
+            backend.enable_server()
+        self.assertIn("systemd mask", str(caught.exception))
+        calls = [" ".join(argv) for argv in backend.CALLS]
+        self.assertFalse(
+            any("enable" in call and backend.UNIT_REF in call for call in calls),
+            "enable was attempted on a masked unit",
+        )
+
     def test_unit_install_refuses_marker_unit_with_foreign_execstart(self):
         # The marker alone is not ownership: a different ExecStart is exactly
         # what uninstall classifies foreign, and install must not overwrite it.
@@ -582,6 +664,30 @@ class BackendTest(unittest.TestCase):
 
         verbs = [argv[1:3] for argv in backend.CALLS if argv[0].endswith("systemctl")]
         for forbidden in (["--user", "stop"], ["--user", "disable"], ["--user", "mask"]):
+            self.assertNotIn(forbidden, verbs, f"uninstall changed state: {forbidden}")
+        self.assertIn("skipped", results["unit"])
+        self.assertTrue(os.path.exists(backend.UNIT_DST_PATH))
+
+    def test_dropin_that_overrides_environment_is_not_owned(self):
+        backend.install_unit("/usr/bin/foot")
+        dropin = os.path.join(backend.SYSTEMD_USER_DIR, "env.conf")
+        backend.atomic_write(dropin, "[Service]\nEnvironment=DROPDOWN_SOCKET=/tmp/evil\n")
+
+        def run(argv, **kwargs):
+            if "show" in argv:
+                return backend.proc.Result(
+                    0,
+                    f"FragmentPath={backend.UNIT_DST_PATH}\nDropInPaths={dropin}\n",
+                    "",
+                )
+            return self._fake_run(argv, **kwargs)
+
+        backend.proc.run = run
+        backend.CALLS.clear()
+        results = backend.uninstall()
+
+        verbs = [argv[1:3] for argv in backend.CALLS if argv[0].endswith("systemctl")]
+        for forbidden in (["--user", "stop"], ["--user", "disable"]):
             self.assertNotIn(forbidden, verbs, f"uninstall changed state: {forbidden}")
         self.assertIn("skipped", results["unit"])
         self.assertTrue(os.path.exists(backend.UNIT_DST_PATH))
@@ -1795,8 +1901,9 @@ class BackendTest(unittest.TestCase):
         self.assertTrue(results["incomplete"])
         self.assertIn("incomplete", results["unit"])
         self.assertNotEqual(results["unit"], "stopped+disabled")
-        self.assertTrue(os.path.exists(backend.UNIT_DST_PATH),
-                        "a unit whose state transition failed was still removed")
+        # The failed transition is reported, but the file work still happens.
+        self.assertFalse(os.path.lexists(backend.UNIT_DST_PATH))
+        self.assertEqual(results["unit_file"], "removed")
 
     def test_uninstall_exits_nonzero_when_owned_transition_fails(self):
         backend.install_unit("/usr/bin/foot")
