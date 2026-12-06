@@ -281,6 +281,21 @@ WantedBy=graphical-session.target
 """
 
 
+# The no_bar key is a hyprbars window rule. It is only emitted when the running
+# compositor reports the plugin (see hyprbars_present() below): on a host without
+# hyprbars an unknown rule key is a permanent hyprctl configerrors entry, and
+# this repo treats configerrors as a signal. The block includes its explanatory
+# comment so the absence path is exactly the pre-hyprbars rules.
+HYPRBARS_PLUGIN = "hyprbars"
+HYPRBARS_MIN_VERSION = (1, 0)
+HYPRBARS_NO_BAR_BLOCK = """\
+  -- Omarchy's hyprbars puts a 30px titlebar ABOVE the client on every floating
+  -- window. On a drop-down panel that titlebar (and its top border) would stay
+  -- inside the bar band even after the client is moved down by the gap, and a
+  -- quake panel has no title to show; keep the whole window bare.
+  ["hyprbars:no_bar"] = true,
+"""
+
 RULES_BODY = f"""\
 {RULES_BEGIN}
 -- Drop-down terminal: centered floating panel on its own special workspace.
@@ -385,17 +400,28 @@ o.window("{DROPDOWN_APP_ID}", {{
   float = true,
   size = {{ "(monitor_w*80/100)", "(monitor_h*45/100)" }},
   move = {{ "(monitor_w*10/100)", "{DEFAULT_BAR_HEIGHT + PANEL_TOP_GAP}" }},
-  -- Omarchy's hyprbars puts a 30px titlebar ABOVE the client on every floating
-  -- window. On a drop-down panel that titlebar (and its top border) would stay
-  -- inside the bar band even after the client is moved down by the gap, and a
-  -- quake panel has no title to show; keep the whole window bare.
-  ["hyprbars:no_bar"] = true,
-  animation = "popin 90%",
+{HYPRBARS_NO_BAR_BLOCK}  animation = "popin 90%",
   border_size = 3,
   rounding = 8,
 }})
 {RULES_END}
 """
+
+# The pre-hyprbars body: the same generated block with the conditional comment
+# and key removed. Derived rather than duplicated so the two paths cannot drift.
+RULES_BODY_WITHOUT_HYPRBARS = RULES_BODY.replace(HYPRBARS_NO_BAR_BLOCK, "")
+
+
+def rules_body(hyprbars=False):
+    """The generated rules: the no_bar key only when hyprbars can parse it.
+
+    `hyprbars` is what hyprbars_present() measured at install time. The absence
+    path is the exact pre-hyprbars body, including its table and marker layout:
+    on a host without the plugin there is no titlebar to suppress and no unknown
+    rule key for hyprctl configerrors to report.
+    """
+    return RULES_BODY if hyprbars else RULES_BODY_WITHOUT_HYPRBARS
+
 
 HOOK_COMMENT = (
     f"-- Added by the {MARKER} plugin: installs the drop-down terminal window rules."
@@ -503,6 +529,44 @@ def _call(name, *args, timeout=10):
         return proc.run(argv, timeout=timeout)
     except (ValueError, OSError, proc.ToolNotFound) as exc:
         return _Failed(f"could not run {name}: {exc}")
+
+
+_HYPRBARS_VERSION_RE = re.compile(r"\A\s*(\d+)\.(\d+)")
+
+
+def _plugin_version_tuple(value):
+    """(major, minor) from a hyprctl plugin version, or None when unparseable."""
+    match = _HYPRBARS_VERSION_RE.match("" if value is None else str(value))
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def hyprbars_present():
+    """Whether the trusted hyprctl reports a hyprbars plugin >= 1.0.
+
+    The generated rules carry a hyprbars-specific window rule, so install() asks
+    this at generation time instead of assuming the plugin exists. The query goes
+    through _call(), which resolves hyprctl like every other tool (never PATH) and
+    bounds its output. A missing hyprctl, a failed query, a malformed/empty
+    payload, or an older plugin is treated as absent: the rules must never carry
+    a key the running compositor cannot parse, and configerrors is a signal.
+    """
+    result = _call("hyprctl", "plugin", "list", "-j")
+    if result.returncode != 0:
+        return False
+    try:
+        plugins = json.loads(result.stdout) if result.stdout.strip() else []
+    except (json.JSONDecodeError, TypeError):
+        return False
+    if not isinstance(plugins, list):
+        return False
+    for plugin in plugins:
+        if not isinstance(plugin, dict) or plugin.get("name") != HYPRBARS_PLUGIN:
+            continue
+        version = _plugin_version_tuple(plugin.get("version"))
+        return version is not None and version >= HYPRBARS_MIN_VERSION
+    return False
 
 
 def _run(argv, timeout=10):
@@ -1243,8 +1307,10 @@ def install(quiet=False):
     existing_rules = read_text(RULES_PATH)
     if existing_rules is not None and RULES_BEGIN not in existing_rules:
         _backup_existing(RULES_PATH, existing_rules)
-    atomic_write(RULES_PATH, RULES_BODY)
+    hyprbars = hyprbars_present()
+    atomic_write(RULES_PATH, rules_body(hyprbars))
     results["rules_file"] = RULES_PATH
+    results["hyprbars"] = "present" if hyprbars else "absent"
 
     # 2. Hook line in hyprland.lua (keys off the full hook line).
     hook_anchor = f'"/hypr/dropdown-terminal.lua"'

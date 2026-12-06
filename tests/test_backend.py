@@ -201,6 +201,126 @@ class BackendTest(unittest.TestCase):
         self.assertIn('["hyprbars:no_bar"] = true', backend.RULES_BODY)
         self.assertIn("titlebar ABOVE the client", backend.RULES_BODY)
 
+    def test_rules_body_emits_no_bar_only_with_hyprbars(self):
+        # The no_bar key is a hyprbars rule. The absence path must be the exact
+        # pre-hyprbars body: no key, no explanatory comment, same markers and
+        # table fields, so a host without the plugin sees no new config errors.
+        present = backend.rules_body(True)
+        absent = backend.rules_body(False)
+        self.assertEqual(present, backend.RULES_BODY)
+        self.assertEqual(absent, backend.RULES_BODY_WITHOUT_HYPRBARS)
+        self.assertIn('["hyprbars:no_bar"] = true', present)
+        self.assertIn("titlebar ABOVE the client", present)
+        self.assertNotIn("hyprbars", absent)
+        self.assertNotIn("no_bar", absent)
+        for body in (present, absent):
+            self.assertIn(backend.RULES_BEGIN, body)
+            self.assertIn(backend.RULES_END, body)
+            self.assertIn('o.window("org.omarchy.dropdown-terminal"', body)
+            self.assertIn('animation = "popin 90%"', body)
+            self.assertIn('move = { "(monitor_w*10/100)", "34" }', body)
+
+    def test_generated_rules_table_parses_with_and_without_hyprbars(self):
+        # Execute the generated file with a stubbed o/hl: a stray comma or a
+        # broken table in either path is a Lua syntax error, and the captured
+        # table proves which path emitted the hyprbars key. Skipped only when no
+        # lua interpreter is installed (the reposition test uses the same guard).
+        lua = shutil.which("lua")
+        if lua is None:
+            self.skipTest("no lua interpreter to execute the generated rules")
+        for hyprbars in (False, True):
+            rules = backend.rules_body(hyprbars)
+            handle, path = tempfile.mkstemp(prefix="ddt-rules-", suffix=".lua")
+            os.close(handle)
+            self.addCleanup(os.unlink, path)
+            with open(path, "w") as stream:
+                stream.write(rules)
+            expected = "true" if hyprbars else "nil"
+            script = (
+                "local captured\n"
+                "o = { window = function(_, rules) captured = rules end }\n"
+                "hl = { config = function() end, on = function() end,"
+                " animation = function() end }\n"
+                f"dofile({json.dumps(path)})\n"
+                'assert(captured, "o.window was not called")\n'
+                f'assert(captured["hyprbars:no_bar"] == {expected},'
+                ' "no_bar key mismatch")\n'
+                'print("table-ok")\n'
+            )
+            completed = subprocess.run(
+                [lua, "-e", script], capture_output=True, text=True, timeout=20
+            )
+            self.assertEqual(
+                completed.returncode,
+                0,
+                f"generated rules (hyprbars={hyprbars}) did not parse: "
+                f"{completed.stdout}\n{completed.stderr}",
+            )
+            self.assertIn("table-ok", completed.stdout)
+
+    def _run_with_plugins(self, plugins, returncode=0, stdout=None):
+        """Proc.run stub whose hyprctl plugin list answers with `plugins`."""
+        real = backend.proc.run
+
+        def run(argv, timeout=None, limit=None, env=None, cwd=None):
+            if tuple(argv[1:]) == ("plugin", "list", "-j"):
+                payload = json.dumps(plugins) if stdout is None else stdout
+                return backend.proc.Result(returncode, payload, "")
+            return self._fake_run(
+                argv, timeout=timeout, limit=limit, env=env, cwd=cwd
+            )
+
+        backend.proc.run = run
+        self.addCleanup(setattr, backend.proc, "run", real)
+
+    def test_hyprbars_present_requires_the_plugin_and_a_supported_version(self):
+        for plugins, expected in (
+            ([{"name": "hyprbars", "version": "1.0"}], True),
+            ([{"name": "hyprbars", "version": "1.2.3"}], True),
+            ([], False),
+            ([{"name": "other", "version": "1.0"}], False),
+            ([{"name": "hyprbars", "version": "0.9"}], False),
+            ([{"name": "hyprbars"}], False),
+            ([{"name": "hyprbars", "version": "dev"}], False),
+        ):
+            backend.proc.run = self._fake_run
+            self._run_with_plugins(plugins)
+            self.assertIs(
+                backend.hyprbars_present(), expected, f"plugins={plugins!r}"
+            )
+
+    def test_hyprbars_present_treats_a_broken_query_as_absent(self):
+        # A missing/failed hyprctl or a malformed payload must not make install
+        # guess that the plugin exists: an unknown rule key would be permanent.
+        for returncode, stdout in (
+            (1, ""),
+            (0, "not json"),
+            (0, "{}"),
+            (0, json.dumps({"name": "hyprbars"})),
+        ):
+            backend.proc.run = self._fake_run
+            self._run_with_plugins(None, returncode=returncode, stdout=stdout)
+            self.assertFalse(
+                backend.hyprbars_present(),
+                f"unexpected present for rc={returncode} stdout={stdout!r}",
+            )
+
+    def test_install_writes_no_bar_only_when_hyprbars_is_present(self):
+        # Generation-time detection, not just the rules_body() helper: the file
+        # install actually writes follows the plugin list.
+        self._run_with_plugins([{"name": "hyprbars", "version": "1.0"}])
+        backend.install(quiet=True)
+        present = backend.read_text(backend.RULES_PATH)
+        self.assertIn('["hyprbars:no_bar"] = true', present)
+
+        backend.proc.run = self._fake_run
+        self._run_with_plugins([])
+        backend.install(quiet=True)
+        absent = backend.read_text(backend.RULES_PATH)
+        self.assertNotIn("hyprbars", absent)
+        self.assertIn(backend.RULES_BEGIN, absent)
+        self.assertIn(backend.RULES_END, absent)
+
     def test_rules_body_reasserts_follow_mouse_after_omarchy_resets_it(self):
         # Regression: Omarchy's workspace-modes.lua caches input.follow_mouse
         # when it loads (before this file, so Omarchy's default 1) and writes
