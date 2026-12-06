@@ -183,6 +183,11 @@ MARKER = "meviusisback.dropdown-terminal"
 
 # Window addresses are echoed to the bar widget; only the compositor's own shape.
 WINDOW_RE = re.compile(r"\A0x[0-9a-fA-F]{1,32}\Z")
+# A drop-in that changes what systemd executes is not ours to trust, even when
+# it lives in our own config directory.
+DROPIN_EXEC_OVERRIDE_RE = re.compile(
+    r"(?m)^\s*Exec(?:Start(?:Pre|Post)?|Stop(?:Post)?|Reload|Condition)\s*="
+)
 
 HYPRLAND_DIR = os.path.join(_validated_config_dir(), "hypr")
 RULES_PATH = os.path.join(HYPRLAND_DIR, "dropdown-terminal.lua")
@@ -223,6 +228,15 @@ UNIT_END = f"# END {MARKER}"
 # confused with a foreign unit and the current body is not accepted there.
 CURRENT_UNIT_SERVER = f"%t/{FOOT_SOCKET_NAME}"
 LEGACY_UNIT_SERVER = "%t/foot-%i.sock"
+# Exact ExecStart tails the plugin has shipped. Ownership compares the whole
+# command line (resolved executable + one of these tails), never substrings:
+# a lookalike with an extra flag must not be accepted.
+CURRENT_UNIT_EXEC_TAIL = (
+    f" --server={CURRENT_UNIT_SERVER} --app-id={DROPDOWN_APP_ID}"
+)
+LEGACY_UNIT_EXEC_TAIL = (
+    f" --server={LEGACY_UNIT_SERVER} --app-id={DROPDOWN_APP_ID}"
+)
 
 def unit_body(foot):
     """The systemd unit, with the RESOLVED foot path substituted in.
@@ -240,7 +254,7 @@ After=graphical-session.target
 ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
-ExecStart={foot} --server={CURRENT_UNIT_SERVER} --app-id={DROPDOWN_APP_ID}
+ExecStart={foot}{CURRENT_UNIT_EXEC_TAIL}
 Restart=on-failure
 NonBlocking=true
 UnsetEnvironment=LISTEN_PID LISTEN_FDS LISTEN_FDNAMES
@@ -633,22 +647,23 @@ def _remove_unit_file(path, key, results):
             results[key] = "removed; backup restored"
         else:
             results[key] = "removed"
-        return
+        return True
     text = read_text(path)
     if text is None:
         if _restore_backup(path):
             results[key] = "absent; backup restored"
         else:
             results[key] = "absent"
-        return
+        return True
     if UNIT_BEGIN not in text:
         results[key] = "skipped: not ours, leaving in place"
-        return
+        return False
     os.unlink(path)
     if _restore_backup(path):
         results[key] = "removed; backup restored"
     else:
         results[key] = "removed"
+    return True
 
 
 def _is_devnull_symlink(path):
@@ -677,24 +692,33 @@ def _split_systemd_paths(value):
             for part in parts if part]
 
 
-def _unit_execstart_is_ours(text, server):
-    """Whether the unit's ExecStart runs this generation of the plugin server.
+def _unit_execstart_is_ours(text, tail):
+    """Whether the unit has exactly one shipped ExecStart command line.
 
-    The marker alone is not enough: a user can copy the header while pointing
-    ExecStart at their own program. The socket argument (which differs between
-    the current unit and the 0.1.x template) and the plugin app id together
-    identify the command line this plugin wrote.
+    `tail` is the full argument string one shipped generation wrote after the
+    resolved foot path (CURRENT_UNIT_EXEC_TAIL or LEGACY_UNIT_EXEC_TAIL). The
+    whole line must be `<absolute-foot-path><tail>`: a lookalike that merely
+    mentions the socket, or appends/prepends another flag, is not ours.
     """
-    for line in text.splitlines():
-        if not line.startswith("ExecStart="):
-            continue
-        command = line[len("ExecStart="):]
-        if (
-            f"--server={server}" in command
-            and f"--app-id={DROPDOWN_APP_ID}" in command
-        ):
-            return True
-    return False
+    lines = [line for line in text.splitlines() if line.startswith("ExecStart=")]
+    if len(lines) != 1:
+        return False
+    command = lines[0][len("ExecStart="):]
+    if not command.endswith(tail):
+        return False
+    executable = command[:-len(tail)] if tail else command
+    # The executable comes from proc.resolve("foot"): an absolute path whose
+    # basename is foot, with no whitespace. Requiring that rejects an injected
+    # second argument before the known tail as well as a lookalike that points
+    # ExecStart at another program but copies the arguments.
+    if (
+        not executable
+        or not os.path.isabs(executable)
+        or os.path.basename(executable) != "foot"
+        or re.search(r"\s", executable)
+    ):
+        return False
+    return command == executable + tail
 
 
 def _systemd_reports_our_unit(ref, path):
@@ -704,10 +728,11 @@ def _systemd_reports_our_unit(ref, path):
     ~/.config/systemd/user (or another XDG config dir) can shadow it. `show`
     reports the file systemd actually loaded.
 
-    The `show` result is allowed to fall back to the marker+ExecStart proof in
-    exactly two cases: systemctl is unreachable (returncode != 0), so there is no
-    answer to contradict; or it answers without a FragmentPath (offline/test
-    harness). It never falls back when systemctl names a different unit file.
+    The `show` result falls back to the marker+ExecStart proof only when
+    systemctl is unreachable (returncode != 0), so there is no answer to
+    contradict. An rc=0 answer without a FragmentPath is the absence of proof,
+    not proof; it is treated as unowned. It never falls back when systemctl
+    names a different unit file.
     """
     result = _call(
         "systemctl",
@@ -733,21 +758,27 @@ def _systemd_reports_our_unit(ref, path):
         real = os.path.realpath(dropin)
         if real != owned_dir and not real.startswith(owned_dir + os.sep):
             return False, f"drop-in {dropin} is outside the plugin config dir"
+        try:
+            dropin_text = read_text(dropin)
+        except ConfigUnreadable as exc:
+            return False, f"drop-in {dropin} is unreadable: {exc}"
+        if dropin_text is None:
+            return False, f"drop-in {dropin} is missing"
+        if DROPIN_EXEC_OVERRIDE_RE.search(dropin_text):
+            return False, f"drop-in {dropin} overrides an Exec directive"
     if not fragment:
-        # Empty FragmentPath fail-open is safe only because the caller has
-        # already proved the marker and the generation-specific ExecStart.
-        return True, ""
+        return False, "systemd reported no loaded unit file"
     if os.path.realpath(fragment) != os.path.realpath(path):
         return False, f"systemd loads {fragment}, not {path}"
     return True, ""
 
 
-def _unit_ownership(path, ref, server):
+def _unit_ownership(path, ref, tail):
     """Classify a unit file: absent, foreign, shadowed, or owned.
 
-    Ownership needs the plugin marker AND the ExecStart for this call site's
-    generation AND systemd resolving the name to this file. Any doubt means
-    unowned: callers then leave both the file and the service state alone.
+    Ownership needs the plugin marker AND the exact ExecStart tail for this call
+    site's generation AND systemd resolving the name to this file. Any doubt
+    means unowned: callers then leave both the file and the service state alone.
     """
     if _is_devnull_symlink(path):
         return "foreign", "unit is masked outside this plugin, leaving in place"
@@ -756,7 +787,7 @@ def _unit_ownership(path, ref, server):
         return "absent", "unit file is absent"
     if UNIT_BEGIN not in text:
         return "foreign", "not ours, leaving in place"
-    if not _unit_execstart_is_ours(text, server):
+    if not _unit_execstart_is_ours(text, tail):
         return "foreign", "not ours (ExecStart is not this plugin's), leaving in place"
     ok, reason = _systemd_reports_our_unit(ref, path)
     if not ok:
@@ -765,14 +796,29 @@ def _unit_ownership(path, ref, server):
 
 
 def _stop_unit(ref):
-    """Stop, disable and unmask a user unit, waiting out Restart=on-failure."""
-    _call("systemctl", "--user", "unmask", ref)
-    _call("systemctl", "--user", "disable", "--now", ref)
+    """Stop, disable and unmask a user unit, waiting out Restart=on-failure.
+
+    Returns (ok, steps): steps records what each systemctl call actually did, and
+    ok is False when a transition we needed (unmask, disable, reaching inactive)
+    failed. The kill is best-effort after the disable, so its result is reported
+    but does not by itself fail the uninstall.
+    """
+    steps = {}
+    steps["unmask"] = _call("systemctl", "--user", "unmask", ref).returncode == 0
+    steps["disable"] = (
+        _call("systemctl", "--user", "disable", "--now", ref).returncode == 0
+    )
+    steps["stopped"] = False
     for _ in range(20):
         if _call("systemctl", "--user", "is-active", ref).stdout.strip() != "active":
+            steps["stopped"] = True
             break
         time.sleep(0.25)
-    _call("systemctl", "--user", "kill", "--kill-whom=main", ref)
+    steps["kill"] = (
+        _call("systemctl", "--user", "kill", "--kill-whom=main", ref).returncode == 0
+    )
+    ok = steps["unmask"] and steps["disable"] and steps["stopped"]
+    return ok, steps
 
 
 def _remove_legacy_unit(results):
@@ -784,25 +830,30 @@ def _remove_legacy_unit(results):
     service state changes; an unproven unit is left running and on disk.
     """
     status, reason = _unit_ownership(
-        LEGACY_UNIT_DST_PATH, LEGACY_UNIT_REF, LEGACY_UNIT_SERVER
+        LEGACY_UNIT_DST_PATH, LEGACY_UNIT_REF, LEGACY_UNIT_EXEC_TAIL
     )
     if status == "absent":
         if _restore_backup(LEGACY_UNIT_DST_PATH):
             results["legacy_unit"] = "backup restored"
-        return
+        return True
     if status != "owned":
         if status == "foreign":
             results["legacy_unit"] = "kept: not ours"
         else:
             results["legacy_unit"] = f"skipped: {reason}"
-        return
-    _stop_unit(LEGACY_UNIT_REF)
+        return True
+    ok, steps = _stop_unit(LEGACY_UNIT_REF)
+    if not ok:
+        failed = ", ".join(name for name, passed in steps.items() if not passed)
+        results["legacy_unit"] = f"incomplete: failed to stop ({failed})"
+        return False
     os.unlink(LEGACY_UNIT_DST_PATH)
     if _restore_backup(LEGACY_UNIT_DST_PATH):
         results["legacy_unit"] = "removed; backup restored"
     else:
         results["legacy_unit"] = "removed"
     _call("systemctl", "--user", "daemon-reload")
+    return True
 
 
 class ConfigUnreadable(RuntimeError):
@@ -930,27 +981,62 @@ def check_keybind_conflict():
     return None
 
 
+def _require_installable_unit():
+    """Refuse to overwrite a unit this plugin cannot prove it owns.
+
+    A foreign or shadowed file at our path is the user's (or another manager's).
+    It is copied aside first, then install stops with the reason; we do not
+    replace it.
+    """
+    status, reason = _unit_ownership(UNIT_DST_PATH, UNIT_REF, CURRENT_UNIT_EXEC_TAIL)
+    if status in ("absent", "owned"):
+        return
+    if not _is_devnull_symlink(UNIT_DST_PATH):
+        existing = read_text(UNIT_DST_PATH)
+        if existing is not None:
+            _backup_existing(UNIT_DST_PATH, existing)
+    raise SystemExit(f"refusing to overwrite {UNIT_DST_PATH}: {reason}")
+
+
 def install_unit(foot=None):
-    """Install the plugin-owned foot server unit, backing up a foreign file."""
+    """Install the plugin-owned foot server unit after proving the target is ours.
+
+    Any existing file that is not byte-identical to the new body is backed up
+    first, including our own unit with a different resolved foot path. A foreign
+    or shadowed unit is never replaced.
+    """
     if foot is None:
         foot = proc.resolve("foot")
     if foot is None:
         raise SystemExit("cannot install the foot server unit: no trusted foot binary")
     os.makedirs(SYSTEMD_USER_DIR, exist_ok=True)
+    new_text = unit_body(foot)
+    _require_installable_unit()
     existing = read_text(UNIT_DST_PATH)
-    if existing is not None and UNIT_BEGIN not in existing:
+    if existing is not None and existing != new_text:
         # atomic_write (mkstemp + replace) rather than open(..., "wb"): a plantable
         # symlink at the backup path must be replaced, not followed to a file of
         # someone else's choosing. read_text already bounded and validated the source.
         _backup_existing(UNIT_DST_PATH, existing)
-    atomic_write(UNIT_DST_PATH, unit_body(foot))
-    _call("systemctl", "--user", "daemon-reload")
+    atomic_write(UNIT_DST_PATH, new_text)
+    result = _call("systemctl", "--user", "daemon-reload")
+    if result.returncode != 0:
+        raise SystemExit("could not reload systemd after writing the plugin unit")
     return True
 
 
 def enable_server():
-    """Enable + start the dropdown foot server instance."""
-    _call("systemctl", "--user", "enable", "--now", UNIT_REF)
+    """Enable + start the dropdown foot server instance.
+
+    Refuse unless systemd resolves the unit name to the file this install just
+    wrote; otherwise a higher-precedence same-name unit would be the one started.
+    """
+    ok, reason = _systemd_reports_our_unit(UNIT_REF, UNIT_DST_PATH)
+    if not ok:
+        raise SystemExit(f"refusing to enable {UNIT_REF}: {reason}")
+    result = _call("systemctl", "--user", "enable", "--now", UNIT_REF)
+    if result.returncode != 0:
+        raise SystemExit(f"could not enable {UNIT_REF}")
 
 
 def install(quiet=False):
@@ -972,6 +1058,8 @@ def install(quiet=False):
         LEGACY_UNIT_DST_PATH + BACKUP_SUFFIX,
         RULES_PATH + BACKUP_SUFFIX,
     ):
+        if path == UNIT_DST_PATH and _is_devnull_symlink(path):
+            continue
         read_text(path)
     require_config_dir()
     bind_body()
@@ -991,6 +1079,10 @@ def install(quiet=False):
             " not group/world-writable)"
         )
     results["tools"] = tools
+
+    # Prove the unit target is ours before the first config write: a foreign or
+    # shadowed same-name unit must abort install without a half-installed config.
+    _require_installable_unit()
 
     # 1. Hyprland rules file (always regenerated, marker-checked). A foreign file
     #    without our marker is backed up first, the same way a foreign unit is.
@@ -1029,8 +1121,12 @@ def install(quiet=False):
 
     # 4. systemd unit (with the validated foot path) + enable. The 0.1.x shared
     #    template is dropped first so its server (on the same socket) is stopped
-    #    before the new unit binds.
-    _remove_legacy_unit(results)
+    #    before the new unit binds. A failed legacy stop is fatal: enabling the
+    #    new unit over a still-running old socket would be a false success.
+    if not _remove_legacy_unit(results):
+        raise SystemExit(
+            "could not stop/remove the 0.1.x legacy unit; refusing to enable the new one"
+        )
     install_unit(tools["foot"])
     enable_server()
     results["unit"] = UNIT_REF
@@ -1042,6 +1138,7 @@ def install(quiet=False):
 
 def uninstall():
     results = {}
+    failures = []
     require_home()
 
     # Validate the configs AND the config directory BEFORE touching systemd: an
@@ -1079,28 +1176,39 @@ def uninstall():
                 os.unlink(MASK_MARKER_PATH)
             except FileNotFoundError:
                 pass
+        else:
+            failures.append("mask")
 
     # 1. Prove ownership BEFORE any service-state change. A same-name unit the
     #    user manages (a hand-written replacement at our path, or one shadowing
     #    ours from ~/.config/systemd/user) must keep running, stay enabled, and
     #    stay on disk.
     unit_status, unit_reason = _unit_ownership(
-        UNIT_DST_PATH, UNIT_REF, CURRENT_UNIT_SERVER
+        UNIT_DST_PATH, UNIT_REF, CURRENT_UNIT_EXEC_TAIL
     )
     masked_by_us = False
+    unit_state_ok = True
     if unit_status == "owned":
         # Stop + disable the server (ordered to defeat Restart respawn), then
         # record that the mask is ours before creating it. A crash between mask
         # and the finally block leaves this marker for the retry to repair.
-        _stop_unit(UNIT_REF)
+        stop_ok, steps = _stop_unit(UNIT_REF)
         try:
             atomic_write(MASK_MARKER_PATH, "masked by dropdown-terminal uninstall\n",
                          mode=0o600)
         except (OSError, SystemExit):
             pass
-        _call("systemctl", "--user", "mask", UNIT_REF)
+        mask_ok = _call("systemctl", "--user", "mask", UNIT_REF).returncode == 0
         masked_by_us = True
-        results["unit"] = "stopped+disabled+masked"
+        unit_state_ok = stop_ok and mask_ok
+        if unit_state_ok:
+            results["unit"] = "stopped+disabled+masked"
+        else:
+            failed = [name for name, passed in steps.items() if not passed]
+            if not mask_ok:
+                failed.append("mask")
+            results["unit"] = "incomplete: failed " + ", ".join(failed)
+            failures.append("unit")
     elif unit_status == "absent":
         results["unit"] = "absent"
     else:
@@ -1145,27 +1253,36 @@ def uninstall():
         # 3. Remove the plugin unit and the 0.1.x shared template, each only when
         #    ownership is proven, restoring any displaced original. An unowned or
         #    shadowed unit file is left in place along with its service state.
-        if unit_status in ("owned", "absent"):
+        if unit_status in ("owned", "absent") and unit_state_ok:
             try:
-                _remove_unit_file(UNIT_DST_PATH, "unit_file", results)
+                if not _remove_unit_file(UNIT_DST_PATH, "unit_file", results):
+                    failures.append("unit_file")
             except (OSError, ValueError, ConfigUnreadable, SystemExit) as exc:
                 results["unit_file"] = f"skipped: {exc}"
+                failures.append("unit_file")
+        elif unit_status == "owned":
+            results["unit_file"] = "skipped: unit state change failed, leaving in place"
         else:
             results["unit_file"] = f"skipped: {unit_reason}"
         try:
-            _remove_legacy_unit(results)
+            if not _remove_legacy_unit(results):
+                failures.append("legacy_unit")
         except (OSError, ValueError, ConfigUnreadable, SystemExit) as exc:
             results["legacy_unit"] = f"skipped: {exc}"
+            failures.append("legacy_unit")
     finally:
         # A mask created by this run, or recorded by an interrupted earlier one,
         # must never survive an uninstall (it would block a reinstall). The
         # marker is the proof that it is ours; a user's own mask is untouched.
         if unit_status == "owned" or masked_by_us:
-            _call("systemctl", "--user", "unmask", UNIT_REF)
-            try:
-                os.unlink(MASK_MARKER_PATH)
-            except FileNotFoundError:
-                pass
+            if _call("systemctl", "--user", "unmask", UNIT_REF).returncode != 0:
+                failures.append("unmask")
+            # Keep the marker if the mask survived, so the next run repairs it.
+            if not _is_devnull_symlink(UNIT_DST_PATH):
+                try:
+                    os.unlink(MASK_MARKER_PATH)
+                except FileNotFoundError:
+                    pass
         if unit_status in ("owned", "absent") or masked_by_us:
             _call("systemctl", "--user", "daemon-reload")
 
@@ -1173,6 +1290,9 @@ def uninstall():
     # may still hold would let a fresh process create a different inode and both
     # proceed, which is the split-brain the lock exists to prevent.
 
+    results["incomplete"] = bool(failures)
+    if failures:
+        results["errors"] = sorted(set(failures))
     print(json.dumps(results, indent=2))
     return results
 
@@ -1334,7 +1454,9 @@ def dispatch(cmd):
     if cmd == "install":
         install()
     elif cmd == "uninstall":
-        uninstall()
+        results = uninstall()
+        if results.get("incomplete"):
+            sys.exit(1)
     elif cmd == "status":
         status()
     elif cmd == "runtime-dir":

@@ -34,6 +34,18 @@ sys.path.insert(0, BACKEND_DIR)
 # to 65534 (unmapped in the user namespace), so tests inject that too.
 TEST_UIDS = (0, os.getuid(), os.stat("/").st_uid)
 
+# Independent literals for the two shipped ExecStart argument tails. Tests must
+# not take these from the code under test, or a wrong constant would also move
+# the expectation.
+CURRENT_EXEC_TAIL = (
+    " --server=%t/foot-dropdown-terminal.sock"
+    " --app-id=org.omarchy.dropdown-terminal"
+)
+LEGACY_EXEC_TAIL = (
+    " --server=%t/foot-%i.sock"
+    " --app-id=org.omarchy.dropdown-terminal"
+)
+
 backend = importlib.import_module("dropdown_terminal")
 
 
@@ -116,7 +128,23 @@ class BackendTest(unittest.TestCase):
 
     @staticmethod
     def _fake_run(argv, timeout=None, limit=None, env=None, cwd=None):
-        """Stand-in for proc.run: reports success without starting anything."""
+        """Stand-in for proc.run: reports success without starting anything.
+
+        `systemctl show` must answer like systemd would for an installed unit:
+        FragmentPath naming the file being asked about. An empty FragmentPath is
+        now unowned (absence of proof), not a pass.
+        """
+        if "show" in argv:
+            ref = argv[-1]
+            path = {
+                backend.UNIT_REF: backend.UNIT_DST_PATH,
+                backend.LEGACY_UNIT_REF: backend.LEGACY_UNIT_DST_PATH,
+            }.get(ref, "")
+            if path and os.path.lexists(path) and not backend._is_devnull_symlink(path):
+                return backend.proc.Result(
+                    0, f"FragmentPath={path}\nDropInPaths=\n", ""
+                )
+            return backend.proc.Result(0, "FragmentPath=\nDropInPaths=\n", "")
         return backend.proc.Result(0, "", "")
 
     def test_rules_body_has_markers(self):
@@ -276,16 +304,101 @@ class BackendTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             backend.remove_block(backend.BINDINGS_LUA, backend.BIND_BEGIN, backend.BIND_END)
 
-    def test_unit_install_backs_up_foreign_file(self):
+    def test_unit_install_refuses_to_overwrite_foreign_file(self):
+        # A file at our path that is not provably ours is the user's. Install
+        # copies it aside, then stops; it must not replace it.
         os.makedirs(backend.SYSTEMD_USER_DIR, exist_ok=True)
-        backend.atomic_write(backend.UNIT_DST_PATH, "# my precious custom unit\n")
-        backend.install_unit()
+        foreign = "# my precious custom unit\n"
+        backend.atomic_write(backend.UNIT_DST_PATH, foreign)
+        with self.assertRaises(SystemExit) as caught:
+            backend.install_unit()
+        self.assertIn("refusing to overwrite", str(caught.exception))
         backup = backend.UNIT_DST_PATH + ".pre-dropdown-terminal.bak"
         self.assertTrue(os.path.exists(backup))
         with open(backup) as f:
-            self.assertEqual(f.read(), "# my precious custom unit\n")
-        with open(backend.UNIT_DST_PATH) as f:
-            self.assertIn(backend.MARKER, f.read())
+            self.assertEqual(f.read(), foreign)
+        self.assertEqual(backend.read_text(backend.UNIT_DST_PATH), foreign)
+
+    def test_unit_install_backs_up_a_differing_owned_body(self):
+        # Marker present but a different resolved foot path: still ours, but the
+        # old body must be copied aside before the new one is written.
+        os.makedirs(backend.SYSTEMD_USER_DIR, exist_ok=True)
+        old = backend.unit_body("/opt/old/foot")
+        backend.atomic_write(backend.UNIT_DST_PATH, old)
+        backend.install_unit("/usr/bin/foot")
+        backup = backend.UNIT_DST_PATH + backend.BACKUP_SUFFIX
+        self.assertEqual(backend.read_text(backup), old)
+        self.assertEqual(backend.read_text(backend.UNIT_DST_PATH),
+                         backend.unit_body("/usr/bin/foot"))
+
+    def test_install_refuses_foreign_unit_before_config_writes(self):
+        os.makedirs(backend.SYSTEMD_USER_DIR, exist_ok=True)
+        backend.atomic_write(backend.UNIT_DST_PATH, "# not ours\n")
+        with self.assertRaises(SystemExit):
+            backend.install(quiet=True)
+        self.assertFalse(os.path.exists(backend.RULES_PATH))
+        self.assertFalse(os.path.exists(backend.BINDINGS_LUA))
+
+    def test_unit_install_refuses_marker_unit_with_foreign_execstart(self):
+        # The marker alone is not ownership: a different ExecStart is exactly
+        # what uninstall classifies foreign, and install must not overwrite it.
+        os.makedirs(backend.SYSTEMD_USER_DIR, exist_ok=True)
+        lookalike = backend.unit_body("/usr/bin/foot").replace(
+            CURRENT_EXEC_TAIL,
+            CURRENT_EXEC_TAIL + " --evil",
+        )
+        backend.atomic_write(backend.UNIT_DST_PATH, lookalike)
+        with self.assertRaises(SystemExit):
+            backend.install_unit("/usr/bin/foot")
+        self.assertEqual(backend.read_text(backend.UNIT_DST_PATH), lookalike)
+        self.assertEqual(
+            backend.read_text(backend.UNIT_DST_PATH + backend.BACKUP_SUFFIX),
+            lookalike,
+        )
+
+    def test_install_fails_when_the_legacy_instance_cannot_be_stopped(self):
+        os.makedirs(backend.SYSTEMD_USER_DIR, exist_ok=True)
+        backend.atomic_write(
+            backend.LEGACY_UNIT_DST_PATH, legacy_unit_body("/usr/bin/foot")
+        )
+
+        def run(argv, **kwargs):
+            if (
+                "disable" in argv
+                and backend.LEGACY_UNIT_REF in argv
+            ):
+                return backend.proc.Result(1, "", "disable failed")
+            return self._fake_run(argv, **kwargs)
+
+        backend.proc.run = run
+        backend.CALLS.clear()
+        with self.assertRaises(SystemExit):
+            backend.install(quiet=True)
+        calls = [" ".join(argv) for argv in backend.CALLS]
+        self.assertFalse(
+            any("enable" in call and backend.UNIT_REF in call for call in calls),
+            "the new unit was enabled while the legacy instance still ran",
+        )
+
+    def test_install_refuses_to_enable_when_systemd_loads_another_unit(self):
+        shadow = os.path.join(SANDBOX, "shadow-install", backend.UNIT_NAME)
+
+        def run(argv, **kwargs):
+            if "show" in argv:
+                return backend.proc.Result(
+                    0, f"FragmentPath={shadow}\nDropInPaths=\n", ""
+                )
+            return self._fake_run(argv, **kwargs)
+
+        backend.proc.run = run
+        backend.CALLS.clear()
+        with self.assertRaises(SystemExit):
+            backend.install(quiet=True)
+        calls = [" ".join(argv) for argv in backend.CALLS]
+        self.assertFalse(
+            any("enable" in call and backend.UNIT_REF in call for call in calls),
+            "install enabled a unit systemd loads from elsewhere",
+        )
 
     def test_unit_install_idempotent_no_second_backup(self):
         backend.install_unit()
@@ -350,9 +463,9 @@ class BackendTest(unittest.TestCase):
     def test_uninstall_restores_the_displaced_unit_and_mode(self):
         os.makedirs(backend.SYSTEMD_USER_DIR, exist_ok=True)
         original = "[Unit]\nDescription=my own foot server\n"
-        backend.atomic_write(backend.UNIT_DST_PATH, original)
-        os.chmod(backend.UNIT_DST_PATH, 0o600)
-        backend.install(quiet=True)
+        backend.atomic_write(backend.UNIT_DST_PATH + backend.BACKUP_SUFFIX, original)
+        os.chmod(backend.UNIT_DST_PATH + backend.BACKUP_SUFFIX, 0o600)
+        backend.atomic_write(backend.UNIT_DST_PATH, backend.unit_body("/usr/bin/foot"))
 
         results = backend.uninstall()
 
@@ -426,6 +539,103 @@ class BackendTest(unittest.TestCase):
         self.assertIn("skipped", results["unit_file"])
         self.assertEqual(backend.read_text(backend.UNIT_DST_PATH), ours)
 
+    def test_empty_fragment_path_is_not_ownership(self):
+        # rc=0 with no FragmentPath is the absence of proof, not a pass: without
+        # knowing what systemd loaded, uninstall must leave the unit alone.
+        os.makedirs(backend.SYSTEMD_USER_DIR, exist_ok=True)
+        ours = backend.unit_body("/usr/bin/foot")
+        backend.atomic_write(backend.UNIT_DST_PATH, ours)
+
+        def run(argv, **kwargs):
+            if "show" in argv:
+                return backend.proc.Result(0, "FragmentPath=\nDropInPaths=\n", "")
+            return self._fake_run(argv, **kwargs)
+
+        backend.proc.run = run
+        backend.CALLS.clear()
+        results = backend.uninstall()
+
+        verbs = [argv[1:3] for argv in backend.CALLS if argv[0].endswith("systemctl")]
+        for forbidden in (["--user", "stop"], ["--user", "disable"], ["--user", "mask"]):
+            self.assertNotIn(forbidden, verbs, f"uninstall changed state: {forbidden}")
+        self.assertIn("skipped", results["unit"])
+        self.assertEqual(backend.read_text(backend.UNIT_DST_PATH), ours)
+
+    def test_dropin_that_overrides_execstart_is_not_owned(self):
+        # Location is not enough: a drop-in in our own dir that resets ExecStart
+        # to another binary means the loaded unit is not the one we wrote.
+        backend.install_unit("/usr/bin/foot")
+        dropin = os.path.join(backend.SYSTEMD_USER_DIR, "override.conf")
+        backend.atomic_write(dropin, "[Service]\nExecStart=/usr/bin/evil\n")
+
+        def run(argv, **kwargs):
+            if "show" in argv:
+                return backend.proc.Result(
+                    0,
+                    f"FragmentPath={backend.UNIT_DST_PATH}\nDropInPaths={dropin}\n",
+                    "",
+                )
+            return self._fake_run(argv, **kwargs)
+
+        backend.proc.run = run
+        backend.CALLS.clear()
+        results = backend.uninstall()
+
+        verbs = [argv[1:3] for argv in backend.CALLS if argv[0].endswith("systemctl")]
+        for forbidden in (["--user", "stop"], ["--user", "disable"], ["--user", "mask"]):
+            self.assertNotIn(forbidden, verbs, f"uninstall changed state: {forbidden}")
+        self.assertIn("skipped", results["unit"])
+        self.assertTrue(os.path.exists(backend.UNIT_DST_PATH))
+
+    def test_lookalike_execstart_with_extra_flag_is_foreign(self):
+        # Substring matching accepted a shipped line plus any extra argument.
+        os.makedirs(backend.SYSTEMD_USER_DIR, exist_ok=True)
+        lookalike = backend.unit_body("/usr/bin/foot").replace(
+            CURRENT_EXEC_TAIL,
+            CURRENT_EXEC_TAIL + " --evil",
+        )
+        backend.atomic_write(backend.UNIT_DST_PATH, lookalike)
+        backend.CALLS.clear()
+        results = backend.uninstall()
+
+        verbs = [argv[1:3] for argv in backend.CALLS if argv[0].endswith("systemctl")]
+        for forbidden in (["--user", "stop"], ["--user", "disable"], ["--user", "mask"]):
+            self.assertNotIn(forbidden, verbs, f"uninstall changed state: {forbidden}")
+        self.assertIn("skipped", results["unit"])
+        self.assertEqual(backend.read_text(backend.UNIT_DST_PATH), lookalike)
+
+    def test_execstart_allowlist_is_exact_whole_line(self):
+        # One accept per shipped body, and an extra flag is always refused.
+        self.assertTrue(
+            backend._unit_execstart_is_ours(
+                backend.unit_body("/usr/bin/foot"), CURRENT_EXEC_TAIL
+            )
+        )
+        self.assertTrue(
+            backend._unit_execstart_is_ours(
+                legacy_unit_body("/usr/bin/foot"), LEGACY_EXEC_TAIL
+            )
+        )
+        for body, tail in (
+            (backend.unit_body("/usr/bin/foot"), CURRENT_EXEC_TAIL),
+            (legacy_unit_body("/usr/bin/foot"), LEGACY_EXEC_TAIL),
+        ):
+            self.assertFalse(
+                backend._unit_execstart_is_ours(
+                    body.replace(tail, tail + " --evil"), tail
+                )
+            )
+            self.assertFalse(
+                backend._unit_execstart_is_ours(
+                    body.replace(tail, " --evil" + tail), tail
+                )
+            )
+            self.assertFalse(
+                backend._unit_execstart_is_ours(
+                    body.replace("/usr/bin/foot", "/usr/bin/evil"), tail
+                )
+            )
+
     def test_uninstall_falls_back_when_systemd_is_unreachable(self):
         # A plain shell without a user bus must still be able to remove our file:
         # the marker+ExecStart proof stands in only because systemctl answered
@@ -451,6 +661,8 @@ class BackendTest(unittest.TestCase):
         # space. Splitting on every whitespace made our own drop-in look foreign.
         backend.install_unit("/usr/bin/foot")
         dropin = os.path.join(backend.SYSTEMD_USER_DIR, "My Dropins", "override.conf")
+        os.makedirs(os.path.dirname(dropin), exist_ok=True)
+        backend.atomic_write(dropin, "[Service]\nNice=5\n")
 
         def run(argv, **kwargs):
             if "show" in argv:
@@ -520,7 +732,9 @@ class BackendTest(unittest.TestCase):
         # local users can read through a traversable parent directory.
         os.makedirs(backend.SYSTEMD_USER_DIR, exist_ok=True)
         os.makedirs(backend.HYPRLAND_DIR, exist_ok=True)
-        backend.atomic_write(backend.UNIT_DST_PATH, "# foreign unit\n")
+        backend.atomic_write(
+            backend.UNIT_DST_PATH, backend.unit_body("/opt/old/foot")
+        )
         os.chmod(backend.UNIT_DST_PATH, 0o600)
         backend.atomic_write(backend.RULES_PATH, "-- foreign rules\n")
         os.chmod(backend.RULES_PATH, 0o640)
@@ -554,7 +768,9 @@ class BackendTest(unittest.TestCase):
         )
 
         backend.atomic_write(backend.UNIT_DST_PATH, mention)
-        backend.install_unit("/usr/bin/foot")
+        with self.assertRaises(SystemExit):
+            backend.install_unit("/usr/bin/foot")
+        self.assertEqual(backend.read_text(backend.UNIT_DST_PATH), mention)
         self.assertEqual(
             backend.read_text(backend.UNIT_DST_PATH + backend.BACKUP_SUFFIX), mention
         )
@@ -564,25 +780,19 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(results["unit_file"], "skipped: not ours, leaving in place")
         self.assertEqual(backend.read_text(backend.UNIT_DST_PATH), mention)
 
-    def test_second_foreign_file_is_backed_up_not_destroyed(self):
-        # A later hand-written file at the plugin path must not be silently lost
-        # because a backup from the first install already exists.
+    def test_second_differing_owned_file_is_backed_up_not_destroyed(self):
+        # An older plugin-owned body (different resolved foot path) must not be
+        # silently lost because a backup from the previous install already exists.
         os.makedirs(backend.SYSTEMD_USER_DIR, exist_ok=True)
-        first, second = "# first\n", "# second\n"
+        first = backend.unit_body("/opt/first/foot")
+        second = backend.unit_body("/opt/second/foot")
         backend.atomic_write(backend.UNIT_DST_PATH, first)
         os.chmod(backend.UNIT_DST_PATH, 0o600)
-        backend.install(quiet=True)
-
-        # Re-seeing the same foreign content must not add a numbered copy.
-        backend.atomic_write(backend.UNIT_DST_PATH, first)
-        backend.install(quiet=True)
-        self.assertFalse(
-            os.path.exists(backend.UNIT_DST_PATH + backend.BACKUP_SUFFIX + ".1")
-        )
+        backend.install_unit("/usr/bin/foot")
 
         backend.atomic_write(backend.UNIT_DST_PATH, second)
         os.chmod(backend.UNIT_DST_PATH, 0o600)
-        backend.install(quiet=True)
+        backend.install_unit("/usr/bin/foot")
 
         backup = backend.UNIT_DST_PATH + backend.BACKUP_SUFFIX
         older = backup + ".1"
@@ -1192,7 +1402,8 @@ class BackendTest(unittest.TestCase):
         with open(backend.UNIT_DST_PATH, "w") as handle:
             handle.write("# foreign unit\n")
         os.symlink(target, backend.UNIT_DST_PATH + ".pre-dropdown-terminal.bak")
-        backend.install_unit("/usr/bin/foot")
+        with self.assertRaises(SystemExit):
+            backend.install_unit("/usr/bin/foot")
         self.assertTrue(os.path.isfile(backend.UNIT_DST_PATH + ".pre-dropdown-terminal.bak"))
         self.assertFalse(os.path.lexists(target), "the symlink target was written through")
 
@@ -1261,6 +1472,36 @@ class BackendTest(unittest.TestCase):
             "echo LINK_LEFT; else echo LINK_REMOVED; fi\n"
         )
         self.assertIn("LINK_REMOVED", out)
+
+    def test_cli_uninstall_stops_when_backend_reports_incomplete(self):
+        # The backend exits non-zero for a failed owned transition/removal, and
+        # `set -e` must stop do_uninstall before it prints a success message.
+        repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        with open(os.path.join(repo, "bin", "omarchy-dropdown-terminal")) as handle:
+            source = handle.read()
+        start = source.index("do_uninstall() {")
+        end = source.index("\n}\n", start) + 3
+        func = source[start:end]
+        home = tempfile.mkdtemp(prefix="ddt-uninst-fail-")
+        self.addCleanup(shutil.rmtree, home, True)
+        script = (
+            "set -e\n"
+            f"HOME={shlex.quote(home)}\n"
+            f"SELF={shlex.quote(os.path.realpath(os.path.join(repo, 'bin', 'omarchy-dropdown-terminal')))}\n"
+            "READLINK_BIN=/usr/bin/readlink\n"
+            "RM=/usr/bin/rm\n"
+            "HYPRCTL=/bin/true\n"
+            'msg() { printf "msg:%s\\n" "$*"; }\n'
+            "run_backend() { printf 'BACKEND_INCOMPLETE\\n'; return 1; }\n"
+            'validate_home() { printf "%s" "$HOME"; }\n'
+            + func + "\n"
+            "do_uninstall\n"
+            "printf 'AFTER_UNINSTALL\\n'\n"
+        )
+        out = terminal_run_bash(script)
+        self.assertIn("BACKEND_INCOMPLETE", out)
+        self.assertNotIn("AFTER_UNINSTALL", out)
+        self.assertNotIn("Uninstalled", out)
 
     def test_install_preserves_a_user_managed_cli_target(self):
         # install used to run `ln -sfn` unconditionally, replacing a symlink the
@@ -1519,6 +1760,52 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(results["unit"], "absent")
         self.assertEqual(results["unit_file"], "absent; backup restored")
         self.assertEqual(backend.read_text(backend.UNIT_DST_PATH), original)
+
+    def test_uninstall_reports_a_failed_owned_transition(self):
+        backend.install_unit("/usr/bin/foot")
+
+        def run(argv, **kwargs):
+            if "show" in argv:
+                return self._fake_run(argv, **kwargs)
+            if "mask" in argv:
+                return backend.proc.Result(1, "", "mask failed")
+            return self._fake_run(argv, **kwargs)
+
+        backend.proc.run = run
+        backend.CALLS.clear()
+        results = backend.uninstall()
+
+        self.assertTrue(results["incomplete"])
+        self.assertIn("incomplete", results["unit"])
+        self.assertNotEqual(results["unit"], "stopped+disabled+masked")
+        self.assertTrue(os.path.exists(backend.UNIT_DST_PATH),
+                        "a unit whose state transition failed was still removed")
+
+    def test_uninstall_exits_nonzero_when_owned_transition_fails(self):
+        backend.install_unit("/usr/bin/foot")
+
+        def run(argv, **kwargs):
+            if "show" in argv:
+                return self._fake_run(argv, **kwargs)
+            if "mask" in argv:
+                return backend.proc.Result(1, "", "mask failed")
+            return self._fake_run(argv, **kwargs)
+
+        backend.proc.run = run
+        with self.assertRaises(SystemExit) as caught:
+            backend.dispatch("uninstall")
+        self.assertEqual(caught.exception.code, 1)
+
+    def test_uninstall_exits_nonzero_when_owned_removal_is_skipped(self):
+        backend.install_unit("/usr/bin/foot")
+        real_remove = backend._remove_unit_file
+        backend._remove_unit_file = lambda *args, **kwargs: False
+        try:
+            with self.assertRaises(SystemExit) as caught:
+                backend.dispatch("uninstall")
+        finally:
+            backend._remove_unit_file = real_remove
+        self.assertEqual(caught.exception.code, 1)
 
     def test_uninstall_prefights_config_dir_before_masking(self):
         # An unusable XDG_CONFIG_HOME must abort BEFORE systemd is touched: no mask

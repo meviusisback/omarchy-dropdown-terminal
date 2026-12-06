@@ -742,7 +742,7 @@ do_uninstall() {
     msg "Left $local_bin in place (not a symlink installed by this plugin)."
   fi
   "$HYPRCTL" reload
-  msg "Uninstalled (keybind, rules, unit, server all removed)."
+  msg "Uninstalled (keybind, rules, and any plugin-owned unit removed)."
 }
 
 do_state_path() {
