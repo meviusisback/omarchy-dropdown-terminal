@@ -217,12 +217,23 @@ BACKUP_SUFFIX = ".pre-dropdown-terminal.bak"
 DROPDOWN_APP_ID = "org.omarchy.dropdown-terminal"
 DROPDOWN_WS = "dropdown"
 
-# Top inset used by the first-map window rule and by the CLI when it cannot read
-# the live bar layer. This is Omarchy's stock bar: Style.qml's [bar]
+# Stock bar height used by the first-map window rule and by the CLI when it cannot
+# read the live bar layer. This is Omarchy's stock bar: Style.qml's [bar]
 # size-horizontal (26) at the 12px base font. Themes and font scaling change the
 # real value, so the CLI reads the bar layer's height on every open and this
-# constant is only the fallback - never a promise about the current theme.
+# constant is only the fallback - never a promise about the current theme. The
+# visible PANEL_TOP_GAP below is added separately (the rule mirrors the sum).
 DEFAULT_BAR_HEIGHT = 26
+
+# Visible gap below a live top bar. A bar's bottom edge alone leaves the panel
+# flush against the bar, where its rounded top border and shadow read as glued
+# to (or part of) the bar. This is a whole number of logical pixels, like the
+# geometry rules themselves; the CLI adds it only when a bar layer is actually
+# visible at the top edge, so a parked or absent bar still leaves no artificial
+# gap at y=0. The first-map rule mirrors the stock fallback sum
+# (DEFAULT_BAR_HEIGHT + PANEL_TOP_GAP); the CLI's PANEL_TOP_GAP holds the same
+# number and the tests fail if the copies drift.
+PANEL_TOP_GAP = 8
 
 RULES_BEGIN = f"-- BEGIN {MARKER} (generated; do not edit)"
 RULES_END = f"-- END {MARKER}"
@@ -273,12 +284,13 @@ WantedBy=graphical-session.target
 RULES_BODY = f"""\
 {RULES_BEGIN}
 -- Drop-down terminal: centered floating panel on its own special workspace.
--- Toggling the workspace plays Hyprland's specialWorkspace animation, whose
--- direction the hl.animation() calls below set to top/bottom so the panel
--- DROPS IN from the top edge and retracts upward. Float + the workspace
--- assignment keep it out of the tiling flow. NO pin/stay_focused: pin would
--- turn a stray spawn into an always-on-top overlay, and stay_focused would
--- glue keyboard focus to it.
+-- Toggling reveals the workspace IN PLACE instead of dropping it from above
+-- the screen. A slide (the engine's default, or a "top" direction token) draws
+-- the panel's top border through the translucent top bar before it reaches its
+-- resting gap; the fade below keeps it at its final position, so the bar's
+-- band is never painted over. Float + the workspace assignment keep it out of
+-- the tiling flow. NO pin/stay_focused: pin would turn a stray spawn into an
+-- always-on-top overlay, and stay_focused would glue keyboard focus to it.
 local ddws = "special:{DROPDOWN_WS}"
 
 -- Two global input settings the dropdown needs (both reverted on uninstall):
@@ -340,14 +352,13 @@ if hl and hl.on then
   hl.on("config.props_refreshed", keep_click_focus)
 end
 
--- Animation direction of the drop (global per leaf, reverted on uninstall).
+-- In-place reveal of the special workspace (global per leaf, reverted on uninstall).
 --
--- The style string carries a direction token ("top"/"bottom"/"left"/"right")
--- that overrides the direction the compositor passes in, and Hyprland starts a
--- special workspace a screen BELOW on IN (Monitor.cpp: left = true), so
--- Omarchy's bare "slidevert" default makes every special workspace rise from
--- the bottom. IN with "top" begins one screen above and animates down to rest;
--- OUT with "bottom" animates back up, i.e. it retracts the way it came.
+-- Direction tokens only matter for a slide: Hyprland starts a special workspace
+-- a screen BELOW on IN (Monitor.cpp: left = true), and a "top" token starts it
+-- a screen ABOVE instead. Either way the panel travels through the top bar
+-- before it settles under it. "fade" cross-fades the workspace at its final
+-- position, so its top border and text are never drawn inside the bar's band.
 --
 -- Caution: hl.animation is per LEAF, so this restyles every special workspace
 -- on the monitor - the Omarchy scratchpad (SUPER + S) included. The engine has
@@ -357,24 +368,29 @@ end
 --
 -- The bezier is Omarchy's own curve (defined in its looknfeel.lua, which loads
 -- before this file), so the motion matches the rest of the shell. A curve that
--- fails to resolve is reported by `hyprctl configerrors`, and the direction pin
--- would then simply not apply.
+-- fails to resolve is reported by `hyprctl configerrors`.
 if hl and hl.animation then
-  hl.animation({{ leaf = "specialWorkspaceIn", enabled = true, speed = 3, bezier = "easeOutQuint", style = "slidevert top" }})
-  hl.animation({{ leaf = "specialWorkspaceOut", enabled = true, speed = 3, bezier = "easeOutQuint", style = "slidevert bottom" }})
+  hl.animation({{ leaf = "specialWorkspaceIn", enabled = true, speed = 3, bezier = "easeOutQuint", style = "fade" }})
+  hl.animation({{ leaf = "specialWorkspaceOut", enabled = true, speed = 3, bezier = "easeOutQuint", style = "fade" }})
 end
 
 -- The panel geometry below is mirrored by reposition_panel() in the plugin's
--- CLI (PANEL_X_NUM / PANEL_X_DEN / PANEL_TOP_FALLBACK): this rule only runs at
--- a window's first map, and the foot server keeps that window alive, so the CLI
--- re-applies it on every open. That runtime path reads the bar layer's real
--- height; the Y below is only the stock fallback for the first map.
+-- CLI (PANEL_X_NUM / PANEL_X_DEN / PANEL_TOP_FALLBACK / PANEL_TOP_GAP): this
+-- rule only runs at a window's first map, and the foot server keeps that window
+-- alive, so the CLI re-applies it on every open. That runtime path reads the
+-- bar layer's real height and adds the gap to it; the Y below is only the
+-- stock fallback for the first map (bar height + gap).
 o.window("{DROPDOWN_APP_ID}", {{
   workspace = ddws,
   float = true,
   size = {{ "(monitor_w*80/100)", "(monitor_h*45/100)" }},
-  move = {{ "(monitor_w*10/100)", "{DEFAULT_BAR_HEIGHT}" }},
-  animation = "slide top",
+  move = {{ "(monitor_w*10/100)", "{DEFAULT_BAR_HEIGHT + PANEL_TOP_GAP}" }},
+  -- Omarchy's hyprbars puts a 30px titlebar ABOVE the client on every floating
+  -- window. On a drop-down panel that titlebar (and its top border) would stay
+  -- inside the bar band even after the client is moved down by the gap, and a
+  -- quake panel has no title to show; keep the whole window bare.
+  ["hyprbars:no_bar"] = true,
+  animation = "popin 90%",
   border_size = 3,
   rounding = 8,
 }})

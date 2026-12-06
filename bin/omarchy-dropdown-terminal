@@ -33,7 +33,13 @@ PANEL_X_DEN="100"     # RULES_BODY:     ...
 # open (below), because it follows the theme's [bar] size-horizontal and font
 # scale. This is Omarchy's stock bar (26 at the 12px base font) for the case
 # where the layer list cannot be read at all.
-PANEL_TOP_FALLBACK="26"  # RULES_BODY: ... , "26" }
+PANEL_TOP_FALLBACK="26"  # stock bar height; RULES_BODY adds the gap (26 + 8 = 34)
+# Visible gap below a live top bar, added to the bar layer's bottom edge so the
+# panel's rounded top border and shadow never read as glued to (or part of) the
+# bar. Whole logical px, like the geometry rules; it is NOT added when the bar is
+# parked/absent (the panel then sits at the monitor's top edge, no artificial
+# gap). Mirrors RULES_BODY's first-map fallback: DEFAULT_BAR_HEIGHT + gap = 34.
+PANEL_TOP_GAP="8"        # RULES_BODY: ... , "34" (26 + 8) }
 
 msg() { printf '%s\n' "$*"; }
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
@@ -474,16 +480,16 @@ end" 2>&1)" || true
 # screen. Re-applying the rule's own numbers on every open makes the position
 # self-healing instead of something the user has to notice and repair.
 #
-# The Lua mirrors RULES_BODY's X (`move = { "(monitor_w*10/100)", "26" }`) but
+# The Lua mirrors RULES_BODY's X (`move = { "(monitor_w*10/100)", "34" }`) but
 # resolves Y at runtime: the bar's height follows the theme's [bar]
 # size-horizontal and the font scale, so a constant is wrong on any non-stock
 # theme. It reads the live omarchy-bar layer from hl.get_layers() on the panel's
-# own monitor: a top bar's bottom edge is the inset. A hidden bar is parked
-# above the top edge by its whole thickness (Bar.qml), so it yields 0 rather
-# than a permanent gap; a bar on another edge contributes no top inset. Only
-# when no bar layer can be found does the bar-off flag decide between 0 and
-# PANEL_TOP_FALLBACK - a stale flag must never override a visible layer. The
-# rule's values are MONITOR-LOCAL and
+# own monitor: a top bar's bottom edge plus PANEL_TOP_GAP is the inset. A hidden
+# bar is parked above the top edge by its whole thickness (Bar.qml), so it
+# yields 0 rather than a permanent gap; a bar on another edge contributes no top
+# inset, and neither case gets the gap. Only when no bar layer can be found does
+# the bar-off flag decide between 0 and PANEL_TOP_FALLBACK - a stale flag must
+# never override a visible layer. The rule's values are MONITOR-LOCAL and
 # Hyprland adds the monitor origin when it applies them
 # (windowGeometry = COMPUTED + MONITOR_POS), while `t.at` and a non-relative
 # hl.dsp.window.move({x, y}) are GLOBAL - so the Lua adds m.x/m.y itself and
@@ -499,7 +505,7 @@ reposition_panel() {
   local script out
   # These constants are spliced into the Lua source below and executed by
   # hyprctl eval: refuse anything but digits before it can reach that channel
-  # (tests fail if any of the three checks is removed).
+  # (tests fail if any of the checks is removed).
   case "$PANEL_X_NUM" in ''|*[!0-9]*)
     printf '%s\n' "reposition_panel: PANEL_X_NUM is not a positive integer, skipping" >&2
     return 1 ;;
@@ -510,6 +516,10 @@ reposition_panel() {
   esac
   case "$PANEL_TOP_FALLBACK" in ''|*[!0-9]*)
     printf '%s\n' "reposition_panel: PANEL_TOP_FALLBACK is not a positive integer, skipping" >&2
+    return 1 ;;
+  esac
+  case "$PANEL_TOP_GAP" in ''|*[!0-9]*)
+    printf '%s\n' "reposition_panel: PANEL_TOP_GAP is not a positive integer, skipping" >&2
     return 1 ;;
   esac
   script="local id = \"$APP_ID\"
@@ -549,7 +559,7 @@ if t and t.monitor then
         if bottom <= 0 then
           top = 0
         elseif l.w > l.h and bottom <= l.h then
-          top = bottom
+          top = bottom + ${PANEL_TOP_GAP}
         else
           top = 0
         end

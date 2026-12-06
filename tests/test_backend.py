@@ -165,27 +165,41 @@ class BackendTest(unittest.TestCase):
         self.assertNotIn("pin = true", backend.RULES_BODY)
         self.assertNotIn("stay_focused = true", backend.RULES_BODY)
 
-    def test_rules_body_pins_the_drop_direction(self):
-        # Regression: a bare `slidevert` keeps Hyprland's default for special
-        # workspaces, which starts one screen BELOW on IN (Monitor.cpp passes
-        # left = true) - the panel rose from the bottom. The direction token in
-        # the style string overrides that, so both leaves must carry one, and
-        # the out leaf must retract the way it came. Matched per animation call
-        # (not as one literal line) so reformatting RULES_BODY cannot fail a
-        # behaviour-neutral test.
-        for leaf, style in (
-            ("specialWorkspaceIn", "slidevert top"),
-            ("specialWorkspaceOut", "slidevert bottom"),
-        ):
+    def test_rules_body_reveals_the_panel_in_place(self):
+        # Regression: the old rules pinned `slidevert top`/`slidevert bottom`
+        # and `animation = "slide top"`, so the panel started above the screen
+        # and its top border was painted through the translucent bar while it
+        # dropped (captured on the owner's machine). The per-leaf leaves are
+        # global, so every special workspace on the monitor must fade in place
+        # rather than slide; the window's own first-map animation must not move
+        # it upward either. Matched per animation call so reformatting
+        # RULES_BODY cannot fail a behaviour-neutral test.
+        for leaf in ("specialWorkspaceIn", "specialWorkspaceOut"):
             pattern = (
                 r"hl\.animation\(\{[^}]*leaf = \"" + leaf + r"\"[^}]*"
-                r"style = \"" + style + r"\"[^}]*\}\)"
+                r'style = "fade"[^}]*\}\)'
             )
             self.assertRegex(
                 backend.RULES_BODY,
                 pattern,
-                f"{leaf} must pin its drop direction ({style})",
+                f"{leaf} must fade in place",
             )
+        self.assertIn('animation = "popin 90%"', backend.RULES_BODY)
+        self.assertNotIn("slidevert", backend.RULES_BODY)
+        self.assertNotIn('animation = "slide top"', backend.RULES_BODY)
+        # The leaves are global: the warning that this restyles every special
+        # workspace (scratchpad included) must stay in the generated file.
+        self.assertIn("global per leaf", backend.RULES_BODY)
+        self.assertIn("scratchpad", backend.RULES_BODY)
+
+    def test_rules_body_keeps_the_titlebar_out_of_the_bar_band(self):
+        # Measured on the owner's machine with the gap in place: Omarchy's
+        # hyprbars draws a 30px titlebar ABOVE a floating window's client, so
+        # the client at y=38 still put the panel's top border at y=5, inside
+        # the bar. A drop-down panel has no title to show, so the rule must
+        # disable that titlebar; otherwise the gap only moves the client.
+        self.assertIn('["hyprbars:no_bar"] = true', backend.RULES_BODY)
+        self.assertIn("titlebar ABOVE the client", backend.RULES_BODY)
 
     def test_rules_body_reasserts_follow_mouse_after_omarchy_resets_it(self):
         # Regression: Omarchy's workspace-modes.lua caches input.follow_mouse
@@ -1399,8 +1413,15 @@ class BackendTest(unittest.TestCase):
         self.assertIn('PANEL_X_NUM="%s"' % match.group(1), cli)
         self.assertIn('PANEL_X_DEN="%s"' % match.group(2), cli)
         # Y is resolved from the live bar layer; the rule's number is only the
-        # fallback, so the two must still agree on that fallback.
-        self.assertIn('PANEL_TOP_FALLBACK="%s"' % match.group(3), cli)
+        # stock first-map fallback (bar height + gap), so the CLI constants must
+        # still add up to it.
+        self.assertEqual(
+            int(match.group(3)),
+            backend.DEFAULT_BAR_HEIGHT + backend.PANEL_TOP_GAP,
+            "the first-map rule must mirror bar height + gap",
+        )
+        self.assertIn('PANEL_TOP_FALLBACK="%s"' % backend.DEFAULT_BAR_HEIGHT, cli)
+        self.assertIn('PANEL_TOP_GAP="%s"' % backend.PANEL_TOP_GAP, cli)
         # ...and the Lua must consume X in the rule's exact op order, with
         # the monitor origin added HERE the way Hyprland adds it when it
         # applies the rule (t.at and the move dispatch are global coordinates)
@@ -1410,13 +1431,15 @@ class BackendTest(unittest.TestCase):
         self.assertIn("local y = m.y + top", cli)
         self.assertIn("local top = ${PANEL_TOP_FALLBACK}", cli)
         # The live source: the omarchy-bar layer on THIS panel's monitor. Its
-        # bottom edge is the inset; a parked/hidden bar yields 0 (no gap), a bar
-        # on another edge yields 0, and a missing layer falls back above.
+        # bottom edge plus the gap is the inset; a parked/hidden bar yields 0
+        # (no gap), a bar on another edge yields 0, and a missing layer falls
+        # back above (also without the gap).
         self.assertIn("hl.get_layers()", cli)
         self.assertIn('l.namespace == \\"omarchy-bar\\"', cli)
         self.assertIn("l.monitor.id == m.id", cli)
         self.assertIn("l.y is GLOBAL in Hyprland's layer list", cli)
         self.assertIn("local bottom = l.y + l.h - m.y", cli)
+        self.assertIn("top = bottom + ${PANEL_TOP_GAP}", cli)
         self.assertIn("ipairs error here", cli)
         self.assertIn("panel monitor scale is", cli)
         self.assertIn("/.local/state/omarchy/toggles/bar-off", cli)
@@ -1495,9 +1518,10 @@ class BackendTest(unittest.TestCase):
         # The Y inset used to be a hardcoded 36, which both gapped the panel on
         # a stock 26px bar and clipped it under a taller themed bar. Run the
         # real reposition Lua against fake layer lists to pin the resolution:
-        # the omarchy-bar layer's bottom edge on the panel's own monitor, zero
-        # for a parked/hidden or non-top bar, the fallback only when no bar
-        # layer exists, and the bar-off toggle winning even over a stale layer.
+        # the omarchy-bar layer's bottom edge PLUS the visible gap on the
+        # panel's own monitor, zero for a parked/hidden or non-top bar (no
+        # artificial gap), the fallback only when no bar layer exists (also
+        # without the gap), and the bar-off toggle winning over a stale layer.
         repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
         with open(os.path.join(repo, "bin", "omarchy-dropdown-terminal")) as handle:
             cli = handle.read()
@@ -1594,18 +1618,21 @@ class BackendTest(unittest.TestCase):
             return {"namespace": "omarchy-bar", "x": 0, "y": y, "w": w, "h": h,
                     "monitor": {"id": monitor_id}}
 
-        self.assertEqual(run_case([bar(1, 0, 30)], top), 30)
+        self.assertEqual(run_case([bar(1, 0, 30)], top), 30 + backend.PANEL_TOP_GAP)
         self.assertEqual(run_case([bar(1, -30, 30)], top), 0)
         self.assertEqual(run_case([bar(1, 1410, 30)], top), 0)
-        self.assertEqual(run_case([bar(1, -10, 30)], top), 20)
+        self.assertEqual(
+            run_case([bar(1, -10, 30)], top), 20 + backend.PANEL_TOP_GAP
+        )
         self.assertEqual(
             run_case([], top),
             backend.DEFAULT_BAR_HEIGHT,
-            "a missing bar layer must use the documented fallback",
+            "a missing bar layer must use the documented fallback, without the gap",
         )
         # Per-monitor: another screen's (taller) bar must not shift this one.
         self.assertEqual(
-            run_case([bar(1, 0, 30), bar(2, 1440, 40)], second), 40 + 1440
+            run_case([bar(1, 0, 30), bar(2, 1440, 40)], second),
+            40 + backend.PANEL_TOP_GAP + 1440,
         )
         # A vertical (left/right) bar is not a top inset.
         self.assertEqual(run_case([bar(1, 0, 1440, w=30)], top), 0)
@@ -1613,12 +1640,14 @@ class BackendTest(unittest.TestCase):
         # geometry and Y are already logical, so the inset is not divided again.
         scaled = {"id": 3, "x": 0, "y": 0, "width": 1800, "height": 1800,
                   "scale": 1.25, "transform": 1}
-        self.assertEqual(run_case([bar(3, 0, 40)], scaled), 40)
+        self.assertEqual(
+            run_case([bar(3, 0, 40)], scaled), 40 + backend.PANEL_TOP_GAP
+        )
         # A stale bar-off flag must NOT override a visible bar: the live layer
-        # wins, so the panel still sits below the bar instead of clipping at 0.
+        # wins, so the panel still sits a visible gap below the bar.
         self.assertEqual(
             run_case([bar(1, 0, 30)], top, flagged=True),
-            30,
+            30 + backend.PANEL_TOP_GAP,
             "a stale bar-off flag over a visible bar put the panel at y=0",
         )
         # With no layer at all, the flag is the only evidence: toggled off means
@@ -1637,7 +1666,7 @@ class BackendTest(unittest.TestCase):
         # The geometry constants are spliced into Lua source that hyprctl eval
         # executes, so a non-numeric value must be refused BEFORE it can reach
         # that channel. Each constant is corrupted separately: deleting any one
-        # of the three checks makes that case run the eval, which this test
+        # of the checks makes that case run the eval, which this test
         # notices both by the exit code and by the shim never being invoked.
         repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
         with open(os.path.join(repo, "bin", "omarchy-dropdown-terminal")) as handle:
@@ -1650,6 +1679,7 @@ class BackendTest(unittest.TestCase):
             "PANEL_X_NUM='10) x()'",
             "PANEL_X_DEN='100) x()'",
             "PANEL_TOP_FALLBACK='26) x()'",
+            "PANEL_TOP_GAP='8) x()'",
         ):
             shim = (
                 "set -uo pipefail\n"
