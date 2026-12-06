@@ -727,10 +727,12 @@ do_install() {
 }
 
 do_uninstall() {
-  local home_dir local_bin link_target
+  local home_dir local_bin link_target backend_status=0
   home_dir="$(validate_home)"
   local_bin="$home_dir/.local/bin/omarchy-dropdown-terminal"
-  run_backend uninstall
+  # A failed unit transition must not strand the rest of the cleanup: keep the
+  # launcher removal and reload, report the backend failure, then exit non-zero.
+  run_backend uninstall || backend_status=$?
   if [ -L "$local_bin" ]; then
     link_target="$("$READLINK_BIN" -f -- "$local_bin" 2>/dev/null)" || link_target=""
     if [ -n "$link_target" ] && [ "$link_target" = "$SELF" ]; then
@@ -742,6 +744,10 @@ do_uninstall() {
     msg "Left $local_bin in place (not a symlink installed by this plugin)."
   fi
   "$HYPRCTL" reload
+  if [ "$backend_status" -ne 0 ]; then
+    msg "Uninstall incomplete (a plugin-owned unit could not be changed); see the errors above."
+    return "$backend_status"
+  fi
   msg "Uninstalled (keybind, rules, and any plugin-owned unit removed)."
 }
 

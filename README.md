@@ -36,7 +36,7 @@ cd ~/.config/omarchy/plugins/meviusisback.dropdown-terminal
 
 `omarchy plugin add` only puts the files on disk; `./install.sh` is the part a plugin cannot do for itself (writing your Hyprland config and enabling a user unit). It:
 
-1. Installs its own systemd user unit `foot-dropdown-terminal.service` (any differing file is copied aside first; a foreign or shadowed unit is never overwritten — install stops with the preserved path; a later differing owned body is kept as a numbered `.bak.N` before the backup is refreshed) — a persistent `foot` server with a dedicated app-id (`org.omarchy.dropdown-terminal`) and its own socket, so your normal foot setup stays untouched. Upgrading from 0.1.x removes the generic `foot-server@.service` template it used to write, but only when that file carries the plugin's own unit header, and restores any file the old install displaced. Uninstall exits non-zero if a plugin-owned unit transition or removal fails, so it cannot print a false success.
+1. Installs its own systemd user unit `foot-dropdown-terminal.service` (any differing file is copied aside first; a foreign or shadowed unit is never overwritten — install stops with the preserved path; a later differing owned body is kept as a numbered `.bak.N` before the backup is refreshed) — a persistent `foot` server with a dedicated app-id (`org.omarchy.dropdown-terminal`) and its own socket, so your normal foot setup stays untouched. Upgrading from 0.1.x removes the generic `foot-server@.service` template it used to write, but only when that file carries the plugin's own unit header, and restores any file the old install displaced. Uninstall finishes launcher/config cleanup and then exits non-zero if a plugin-owned unit transition or removal failed, so it cannot print a false success.
 2. Writes `dropdown-terminal.lua` (window rules) under the Hyprland config dir (`$XDG_CONFIG_HOME/hypr`, or `~/.config/hypr` when unset) and hooks it into `~/.config/hypr/hyprland.lua` (same pattern as the Omarchy workspace-layout plugin).
 3. Writes a marker-anchored keybind block to `~/.config/hypr/bindings.lua`: `SUPER + U` → `~/.local/bin/omarchy-dropdown-terminal toggle`. Re-running `install.sh` is safe: it refreshes the block when its contents changed and reports `updated` when it did.
 4. Reloads Hyprland. Press **SUPER + U**.
@@ -85,7 +85,7 @@ Everything runs in your own user session: no network access, no root, and no sys
 Verify with:
 
 ```bash
-python3 tests/test_backend.py        # 95 - config writes, keybind refresh, idempotency, ownership + tool resolution
+python3 tests/test_backend.py        # 94 - config writes, keybind refresh, idempotency, ownership + tool resolution
 python3 tests/test_proc.py           # 21 - trusted-path resolver, bounded output, timeouts
 python3 tests/test_focus_watcher.py  # 41 - event state machine, path validation, state file, socket
 ```

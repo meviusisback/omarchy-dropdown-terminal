@@ -209,10 +209,6 @@ LEGACY_UNIT_SRC_NAME = "foot-server@.service"
 LEGACY_UNIT_DST_PATH = os.path.join(SYSTEMD_USER_DIR, LEGACY_UNIT_SRC_NAME)
 LEGACY_UNIT_REF = "foot-server@dropdown-terminal.service"
 FOOT_SOCKET_NAME = "foot-dropdown-terminal.sock"
-# Written just before uninstall masks our unit and removed after it unmasks.
-# A run that dies in between leaves this marker, which is what tells a retry
-# that the mask is this plugin's to repair (and never a user's own mask).
-MASK_MARKER_PATH = UNIT_DST_PATH + ".uninstall-masked"
 # Suffix for copies of foreign files taken before this plugin overwrites them.
 BACKUP_SUFFIX = ".pre-dropdown-terminal.bak"
 
@@ -638,16 +634,6 @@ def _remove_unit_file(path, key, results):
     A foreign file the user put at this path after install (or one that was never
     ours) is left untouched: uninstall must never delete someone else's unit.
     """
-    if _is_devnull_symlink(path):
-        # systemd mask created by this uninstall: drop the mask symlink so the
-        # real unit is removed (and any displaced original restored) instead of
-        # being read as a non-regular file.
-        os.unlink(path)
-        if _restore_backup(path):
-            results[key] = "removed; backup restored"
-        else:
-            results[key] = "removed"
-        return True
     text = read_text(path)
     if text is None:
         if _restore_backup(path):
@@ -664,20 +650,6 @@ def _remove_unit_file(path, key, results):
     else:
         results[key] = "removed"
     return True
-
-
-def _is_devnull_symlink(path):
-    """Whether `path` is a systemd mask (`<unit> -> /dev/null`)."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    if not stat_module.S_ISLNK(st.st_mode):
-        return False
-    try:
-        return os.path.realpath(path) == os.path.realpath(os.devnull)
-    except OSError:      # pragma: no cover - realpath only fails on weird cycles
-        return False
 
 
 def _split_systemd_paths(value):
@@ -700,10 +672,14 @@ def _unit_execstart_is_ours(text, tail):
     whole line must be `<absolute-foot-path><tail>`: a lookalike that merely
     mentions the socket, or appends/prepends another flag, is not ours.
     """
-    lines = [line for line in text.splitlines() if line.startswith("ExecStart=")]
-    if len(lines) != 1:
+    # A body that adds ExecStartPre=, ExecCondition=, ExecStop=, etc. is not the
+    # unit this plugin wrote, matching the drop-in rule below.
+    exec_lines = [
+        line for line in text.splitlines() if DROPIN_EXEC_OVERRIDE_RE.match(line)
+    ]
+    if len(exec_lines) != 1 or not exec_lines[0].startswith("ExecStart="):
         return False
-    command = lines[0][len("ExecStart="):]
+    command = exec_lines[0][len("ExecStart="):]
     if not command.endswith(tail):
         return False
     executable = command[:-len(tail)] if tail else command
@@ -780,8 +756,6 @@ def _unit_ownership(path, ref, tail):
     site's generation AND systemd resolving the name to this file. Any doubt
     means unowned: callers then leave both the file and the service state alone.
     """
-    if _is_devnull_symlink(path):
-        return "foreign", "unit is masked outside this plugin, leaving in place"
     text = read_text(path)
     if text is None:
         return "absent", "unit file is absent"
@@ -796,15 +770,14 @@ def _unit_ownership(path, ref, tail):
 
 
 def _stop_unit(ref):
-    """Stop, disable and unmask a user unit, waiting out Restart=on-failure.
+    """Stop and disable a user unit, waiting out Restart=on-failure.
 
     Returns (ok, steps): steps records what each systemctl call actually did, and
-    ok is False when a transition we needed (unmask, disable, reaching inactive)
-    failed. The kill is best-effort after the disable, so its result is reported
-    but does not by itself fail the uninstall.
+    ok is False when a transition we needed (disable, reaching inactive) failed.
+    The kill is best-effort after the disable, so its result is reported but does
+    not by itself fail the uninstall.
     """
     steps = {}
-    steps["unmask"] = _call("systemctl", "--user", "unmask", ref).returncode == 0
     steps["disable"] = (
         _call("systemctl", "--user", "disable", "--now", ref).returncode == 0
     )
@@ -817,7 +790,7 @@ def _stop_unit(ref):
     steps["kill"] = (
         _call("systemctl", "--user", "kill", "--kill-whom=main", ref).returncode == 0
     )
-    ok = steps["unmask"] and steps["disable"] and steps["stopped"]
+    ok = steps["disable"] and steps["stopped"]
     return ok, steps
 
 
@@ -839,12 +812,16 @@ def _remove_legacy_unit(results):
     if status != "owned":
         if status == "foreign":
             results["legacy_unit"] = "kept: not ours"
-        else:
-            results["legacy_unit"] = f"skipped: {reason}"
-        return True
+            return True
+        # Shadowed/unprovable: a legacy instance may still be running on the same
+        # socket, so callers must not treat this as safe to install/enable over.
+        results["legacy_unit"] = f"skipped: {reason}"
+        return False
     ok, steps = _stop_unit(LEGACY_UNIT_REF)
     if not ok:
-        failed = ", ".join(name for name, passed in steps.items() if not passed)
+        failed = ", ".join(
+            name for name, passed in steps.items() if not passed and name != "kill"
+        )
         results["legacy_unit"] = f"incomplete: failed to stop ({failed})"
         return False
     os.unlink(LEGACY_UNIT_DST_PATH)
@@ -991,19 +968,19 @@ def _require_installable_unit():
     status, reason = _unit_ownership(UNIT_DST_PATH, UNIT_REF, CURRENT_UNIT_EXEC_TAIL)
     if status in ("absent", "owned"):
         return
-    if not _is_devnull_symlink(UNIT_DST_PATH):
-        existing = read_text(UNIT_DST_PATH)
-        if existing is not None:
-            _backup_existing(UNIT_DST_PATH, existing)
+    existing = read_text(UNIT_DST_PATH)
+    if existing is not None:
+        _backup_existing(UNIT_DST_PATH, existing)
     raise SystemExit(f"refusing to overwrite {UNIT_DST_PATH}: {reason}")
 
 
 def install_unit(foot=None):
-    """Install the plugin-owned foot server unit after proving the target is ours.
+    """Write the plugin-owned foot server unit.
 
-    Any existing file that is not byte-identical to the new body is backed up
-    first, including our own unit with a different resolved foot path. A foreign
-    or shadowed unit is never replaced.
+    `install()` proves ownership once, before its first config write; this
+    function is reached only after that check. It backs up any existing file that
+    is not byte-identical to the new body, including our own unit with a different
+    resolved foot path.
     """
     if foot is None:
         foot = proc.resolve("foot")
@@ -1011,7 +988,6 @@ def install_unit(foot=None):
         raise SystemExit("cannot install the foot server unit: no trusted foot binary")
     os.makedirs(SYSTEMD_USER_DIR, exist_ok=True)
     new_text = unit_body(foot)
-    _require_installable_unit()
     existing = read_text(UNIT_DST_PATH)
     if existing is not None and existing != new_text:
         # atomic_write (mkstemp + replace) rather than open(..., "wb"): a plantable
@@ -1058,8 +1034,6 @@ def install(quiet=False):
         LEGACY_UNIT_DST_PATH + BACKUP_SUFFIX,
         RULES_PATH + BACKUP_SUFFIX,
     ):
-        if path == UNIT_DST_PATH and _is_devnull_symlink(path):
-            continue
         read_text(path)
     require_config_dir()
     bind_body()
@@ -1143,15 +1117,8 @@ def uninstall():
 
     # Validate the configs AND the config directory BEFORE touching systemd: an
     # unreadable file - or an XDG_CONFIG_HOME that fails validation at write time -
-    # must not leave the unit disabled+masked with our blocks still installed.
+    # must not leave the unit disabled with our blocks still installed.
     require_config_dir()
-    # A unit path that is a /dev/null symlink is a systemd mask, not a file we
-    # can read. If our marker is present, a previous uninstall created it and
-    # died before its finally block: repair that mask now, after the config
-    # preflight and before ownership is probed. Without the marker it is the
-    # user's mask and is left alone.
-    masked_path = _is_devnull_symlink(UNIT_DST_PATH)
-    mask_marker = os.path.lexists(MASK_MARKER_PATH)
     for path in (
         UNIT_DST_PATH,
         LEGACY_UNIT_DST_PATH,
@@ -1162,22 +1129,7 @@ def uninstall():
         LEGACY_UNIT_DST_PATH + BACKUP_SUFFIX,
         RULES_PATH + BACKUP_SUFFIX,
     ):
-        if path == UNIT_DST_PATH and masked_path:
-            continue
         read_text(path)
-    if mask_marker:
-        if masked_path or not os.path.lexists(UNIT_DST_PATH):
-            _call("systemctl", "--user", "unmask", UNIT_REF)
-            _call("systemctl", "--user", "daemon-reload")
-        # Keep the marker when the mask is still there (systemctl unreachable),
-        # so the next run can try again.
-        if not _is_devnull_symlink(UNIT_DST_PATH):
-            try:
-                os.unlink(MASK_MARKER_PATH)
-            except FileNotFoundError:
-                pass
-        else:
-            failures.append("mask")
 
     # 1. Prove ownership BEFORE any service-state change. A same-name unit the
     #    user manages (a hand-written replacement at our path, or one shadowing
@@ -1186,27 +1138,19 @@ def uninstall():
     unit_status, unit_reason = _unit_ownership(
         UNIT_DST_PATH, UNIT_REF, CURRENT_UNIT_EXEC_TAIL
     )
-    masked_by_us = False
     unit_state_ok = True
     if unit_status == "owned":
-        # Stop + disable the server (ordered to defeat Restart respawn), then
-        # record that the mask is ours before creating it. A crash between mask
-        # and the finally block leaves this marker for the retry to repair.
+        # Stop + disable the server (ordered to defeat Restart respawn). Masking
+        # is not attempted: a unit cannot be masked while its file occupies the
+        # mask path, so the real command fails and would block all cleanup.
         stop_ok, steps = _stop_unit(UNIT_REF)
-        try:
-            atomic_write(MASK_MARKER_PATH, "masked by dropdown-terminal uninstall\n",
-                         mode=0o600)
-        except (OSError, SystemExit):
-            pass
-        mask_ok = _call("systemctl", "--user", "mask", UNIT_REF).returncode == 0
-        masked_by_us = True
-        unit_state_ok = stop_ok and mask_ok
+        unit_state_ok = stop_ok
         if unit_state_ok:
-            results["unit"] = "stopped+disabled+masked"
+            results["unit"] = "stopped+disabled"
         else:
-            failed = [name for name, passed in steps.items() if not passed]
-            if not mask_ok:
-                failed.append("mask")
+            failed = [
+                name for name, passed in steps.items() if not passed and name != "kill"
+            ]
             results["unit"] = "incomplete: failed " + ", ".join(failed)
             failures.append("unit")
     elif unit_status == "absent":
@@ -1218,8 +1162,8 @@ def uninstall():
 
     try:
         # 2. Remove the keybind block, the hook line, the rules file. Failures are
-        #    reported, not fatal: aborting here would leave the unit masked and every
-        #    retry would fail at the same place.
+        #    reported, not fatal: aborting here would leave the unit disabled and
+        #    every retry would fail at the same place.
         try:
             results["keybind_removed"] = remove_block(BINDINGS_LUA, BIND_BEGIN, BIND_END)
         except (ValueError, ConfigUnreadable, RuntimeError, OSError, SystemExit) as exc:
@@ -1271,19 +1215,7 @@ def uninstall():
             results["legacy_unit"] = f"skipped: {exc}"
             failures.append("legacy_unit")
     finally:
-        # A mask created by this run, or recorded by an interrupted earlier one,
-        # must never survive an uninstall (it would block a reinstall). The
-        # marker is the proof that it is ours; a user's own mask is untouched.
-        if unit_status == "owned" or masked_by_us:
-            if _call("systemctl", "--user", "unmask", UNIT_REF).returncode != 0:
-                failures.append("unmask")
-            # Keep the marker if the mask survived, so the next run repairs it.
-            if not _is_devnull_symlink(UNIT_DST_PATH):
-                try:
-                    os.unlink(MASK_MARKER_PATH)
-                except FileNotFoundError:
-                    pass
-        if unit_status in ("owned", "absent") or masked_by_us:
+        if unit_status in ("owned", "absent"):
             _call("systemctl", "--user", "daemon-reload")
 
     # The lock file is deliberately NOT removed: unlinking a lock another process
