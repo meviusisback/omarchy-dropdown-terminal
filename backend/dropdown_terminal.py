@@ -288,6 +288,9 @@ WantedBy=graphical-session.target
 # comment so the absence path is exactly the pre-hyprbars rules.
 HYPRBARS_PLUGIN = "hyprbars"
 HYPRBARS_MIN_VERSION = (1, 0)
+HYPRBARS_PRESENT = "present"
+HYPRBARS_ABSENT = "absent"
+HYPRBARS_UNKNOWN = "unknown"
 HYPRBARS_NO_BAR_BLOCK = """\
   -- Omarchy's hyprbars puts a 30px titlebar ABOVE the client on every floating
   -- window. On a drop-down panel that titlebar (and its top border) would stay
@@ -542,31 +545,46 @@ def _plugin_version_tuple(value):
     return int(match.group(1)), int(match.group(2))
 
 
-def hyprbars_present():
-    """Whether the trusted hyprctl reports a hyprbars plugin >= 1.0.
+def hyprbars_probe():
+    """Return (state, reason) for the running compositor's hyprbars support.
 
-    The generated rules carry a hyprbars-specific window rule, so install() asks
-    this at generation time instead of assuming the plugin exists. The query goes
-    through _call(), which resolves hyprctl like every other tool (never PATH) and
-    bounds its output. A missing hyprctl, a failed query, a malformed/empty
-    payload, or an older plugin is treated as absent: the rules must never carry
-    a key the running compositor cannot parse, and configerrors is a signal.
+    The three states are deliberately distinct:
+
+    present  hyprctl was resolved and run, its plugin list parsed, and a
+             hyprbars >= HYPRBARS_MIN_VERSION entry was found.
+    absent   hyprctl was resolved and run, the payload parsed, and no supported
+             hyprbars was reported (including one older than the minimum).
+    unknown  hyprctl could not be resolved or run, or its payload could not be
+             parsed. `reason` is a short phrase for install's warning.
+
+    The previous boolean probe collapsed unknown into absent, so a host where
+    the trusted resolver has no hyprctl (for example /usr/bin owned by nobody)
+    silently lost the titlebar rule and the panel could paint in the bar band.
+    install() now warns and says why instead of treating an unanswered question
+    as a negative answer.
     """
     result = _call("hyprctl", "plugin", "list", "-j")
-    if result.returncode != 0:
-        return False
+    if isinstance(result, _Failed):
+        return HYPRBARS_UNKNOWN, "hyprctl unavailable"
+    if result.returncode != 0 or getattr(result, "timed_out", False):
+        return HYPRBARS_UNKNOWN, "hyprctl failed"
+    if getattr(result, "truncated", False):
+        return HYPRBARS_UNKNOWN, "plugin list truncated"
     try:
         plugins = json.loads(result.stdout) if result.stdout.strip() else []
     except (json.JSONDecodeError, TypeError):
-        return False
+        return HYPRBARS_UNKNOWN, "plugin list unreadable"
     if not isinstance(plugins, list):
-        return False
+        return HYPRBARS_UNKNOWN, "plugin list unreadable"
     for plugin in plugins:
         if not isinstance(plugin, dict) or plugin.get("name") != HYPRBARS_PLUGIN:
             continue
         version = _plugin_version_tuple(plugin.get("version"))
-        return version is not None and version >= HYPRBARS_MIN_VERSION
-    return False
+        if version is not None and version >= HYPRBARS_MIN_VERSION:
+            return HYPRBARS_PRESENT, ""
+        # hyprbars answered, just not at a version whose key we can trust.
+        return HYPRBARS_ABSENT, ""
+    return HYPRBARS_ABSENT, ""
 
 
 def _run(argv, timeout=10):
@@ -1307,10 +1325,14 @@ def install(quiet=False):
     existing_rules = read_text(RULES_PATH)
     if existing_rules is not None and RULES_BEGIN not in existing_rules:
         _backup_existing(RULES_PATH, existing_rules)
-    hyprbars = hyprbars_present()
-    atomic_write(RULES_PATH, rules_body(hyprbars))
+    hyprbars, hyprbars_reason = hyprbars_probe()
+    atomic_write(RULES_PATH, rules_body(hyprbars == HYPRBARS_PRESENT))
     results["rules_file"] = RULES_PATH
-    results["hyprbars"] = "present" if hyprbars else "absent"
+    results["hyprbars"] = hyprbars
+    if hyprbars == HYPRBARS_UNKNOWN:
+        print(
+            f"hyprbars: unknown ({hyprbars_reason}), titlebar rule not written"
+        )
 
     # 2. Hook line in hyprland.lua (keys off the full hook line).
     hook_anchor = f'"/hypr/dropdown-terminal.lua"'
