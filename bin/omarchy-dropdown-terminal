@@ -681,14 +681,28 @@ do_install() {
   # Everything the plugin cannot do for itself: config edits + the user unit.
   # The ~/.local/bin link comes FIRST: the keybind the backend writes points at it,
   # and an absolute path that does not exist would make SUPER+U a silent no-op.
-  local home_dir local_bin
+  local home_dir local_bin link_target linked=0
   home_dir="$(validate_home)"
   local_bin="$home_dir/.local/bin/omarchy-dropdown-terminal"
   [ "$SELF" != "$local_bin" ] || die "refusing to link $local_bin to itself (run the installer from the plugin directory, not through ~/.local/bin)"
-  [ -e "$local_bin" ] && [ ! -L "$local_bin" ] && die "$local_bin exists and is not a symlink"
   "$MKDIR" -p "$home_dir/.local/bin" || die "cannot create $home_dir/.local/bin"
-  "$LN" -sfn "$SELF" "$local_bin" || die "cannot link $local_bin"
-  [ -x "$local_bin" ] || die "$local_bin is not executable after linking"
+  if [ -L "$local_bin" ]; then
+    link_target="$("$READLINK_BIN" -f -- "$local_bin" 2>/dev/null)" || link_target=""
+    if [ -n "$link_target" ] && [ "$link_target" = "$SELF" ]; then
+      "$LN" -sfn "$SELF" "$local_bin" || die "cannot link $local_bin"
+      linked=1
+    else
+      msg "Left $local_bin in place (points to ${link_target:-an unresolvable target}, not this plugin's launcher)."
+    fi
+  elif [ -e "$local_bin" ]; then
+    msg "Left $local_bin in place (not a symlink installed by this plugin)."
+  else
+    "$LN" -sfn "$SELF" "$local_bin" || die "cannot link $local_bin"
+    linked=1
+  fi
+  if [ "$linked" = 1 ]; then
+    [ -x "$local_bin" ] || die "$local_bin is not executable after linking"
+  fi
   "$PYTHON" -I -E -S -c "import py_compile,sys; py_compile.compile(sys.argv[1], doraise=True)" "$BACKEND" \
     || die "backend failed to compile"
   run_backend install
@@ -701,13 +715,18 @@ do_install() {
 }
 
 do_uninstall() {
-  local home_dir local_bin
+  local home_dir local_bin link_target
   home_dir="$(validate_home)"
   local_bin="$home_dir/.local/bin/omarchy-dropdown-terminal"
   run_backend uninstall
   "$SYSTEMCTL" --user daemon-reload
   if [ -L "$local_bin" ]; then
-    "$RM" -f "$local_bin"
+    link_target="$("$READLINK_BIN" -f -- "$local_bin" 2>/dev/null)" || link_target=""
+    if [ -n "$link_target" ] && [ "$link_target" = "$SELF" ]; then
+      "$RM" -f "$local_bin"
+    else
+      msg "Left $local_bin in place (points to ${link_target:-an unresolvable target}, not this plugin's launcher)."
+    fi
   else
     msg "Left $local_bin in place (not a symlink installed by this plugin)."
   fi

@@ -631,6 +631,83 @@ def _remove_unit_file(path, key, results):
         results[key] = "removed"
 
 
+def _unit_execstart_is_ours(text):
+    """Whether the unit's ExecStart runs this plugin's server, not a lookalike.
+
+    The marker alone is not enough: a user can copy the header while pointing
+    ExecStart at their own program. The private socket name and the plugin app id
+    together identify the command line this plugin writes.
+    """
+    for line in text.splitlines():
+        if not line.startswith("ExecStart="):
+            continue
+        command = line[len("ExecStart="):]
+        if (
+            f"--server=%t/{FOOT_SOCKET_NAME}" in command
+            and f"--app-id={DROPDOWN_APP_ID}" in command
+        ):
+            return True
+    return False
+
+
+def _systemd_reports_our_unit(ref, path):
+    """Whether systemd resolves `ref` to exactly `path`, with only our drop-ins.
+
+    A file at our path does not prove systemd uses it: a same-name unit in
+    ~/.config/systemd/user (or another XDG config dir) can shadow it. `show`
+    reports the file systemd actually loaded. When it reports no FragmentPath at
+    all (systemd unreachable in an offline/test environment), fall back to the
+    file already proved ours; an explicitly different path always wins.
+    """
+    result = _call(
+        "systemctl",
+        "--user",
+        "show",
+        "--property=FragmentPath",
+        "--property=DropInPaths",
+        ref,
+    )
+    if result.returncode != 0:
+        return False, "systemctl could not report the loaded unit"
+    fragment = ""
+    dropins = []
+    for line in result.stdout.splitlines():
+        if line.startswith("FragmentPath="):
+            fragment = line.split("=", 1)[1].strip()
+        elif line.startswith("DropInPaths="):
+            dropins = line.split("=", 1)[1].split()
+    owned_dir = os.path.realpath(SYSTEMD_USER_DIR)
+    for dropin in dropins:
+        real = os.path.realpath(dropin)
+        if real != owned_dir and not real.startswith(owned_dir + os.sep):
+            return False, f"drop-in {dropin} is outside the plugin config dir"
+    if not fragment:
+        return True, ""
+    if os.path.realpath(fragment) != os.path.realpath(path):
+        return False, f"systemd loads {fragment}, not {path}"
+    return True, ""
+
+
+def _unit_ownership(path, ref):
+    """Classify a unit file: absent, foreign, shadowed, or owned.
+
+    Ownership needs the plugin marker AND this plugin's ExecStart AND systemd
+    resolving the name to this file. Any doubt means unowned: callers then leave
+    both the file and the service state alone.
+    """
+    text = read_text(path)
+    if text is None:
+        return "absent", "unit file is absent"
+    if UNIT_BEGIN not in text:
+        return "foreign", "not ours, leaving in place"
+    if not _unit_execstart_is_ours(text):
+        return "foreign", "not ours (ExecStart is not this plugin's), leaving in place"
+    ok, reason = _systemd_reports_our_unit(ref, path)
+    if not ok:
+        return "shadowed", f"ownership not proven ({reason}); leaving file and state alone"
+    return "owned", "owned"
+
+
 def _stop_unit(ref):
     """Stop, disable and unmask a user unit, waiting out Restart=on-failure."""
     _call("systemctl", "--user", "unmask", ref)
@@ -647,15 +724,20 @@ def _remove_legacy_unit(results):
 
     A foreign file (no marker) is never touched - it is the user's own template,
     possibly serving other foot instances. When ours is removed, a displaced
-    original is restored with its original mode.
+    original is restored with its original mode. Ownership is proved before any
+    service state changes; an unproven unit is left running and on disk.
     """
     text = read_text(LEGACY_UNIT_DST_PATH)
     if text is None:
         if _restore_backup(LEGACY_UNIT_DST_PATH):
             results["legacy_unit"] = "backup restored"
         return
-    if UNIT_BEGIN not in text:
-        results["legacy_unit"] = "kept: not ours"
+    status, reason = _unit_ownership(LEGACY_UNIT_DST_PATH, LEGACY_UNIT_REF)
+    if status != "owned":
+        if status == "foreign":
+            results["legacy_unit"] = "kept: not ours"
+        else:
+            results["legacy_unit"] = f"skipped: {reason}"
         return
     _stop_unit(LEGACY_UNIT_REF)
     os.unlink(LEGACY_UNIT_DST_PATH)
@@ -921,12 +1003,24 @@ def uninstall():
     ):
         read_text(path)
 
-    # 1. Stop + disable the server (ordered to defeat Restart respawn).
-    _stop_unit(UNIT_REF)
-    try:
+    # 1. Prove ownership BEFORE any service-state change. A same-name unit the
+    #    user manages (a hand-written replacement at our path, or one shadowing
+    #    ours from ~/.config/systemd/user) must keep running, stay enabled, and
+    #    stay on disk.
+    unit_status, unit_reason = _unit_ownership(UNIT_DST_PATH, UNIT_REF)
+    if unit_status == "owned":
+        # Stop + disable the server (ordered to defeat Restart respawn).
+        _stop_unit(UNIT_REF)
         _call("systemctl", "--user", "mask", UNIT_REF)
         results["unit"] = "stopped+disabled+masked"
+    elif unit_status == "absent":
+        results["unit"] = "absent"
+    else:
+        results["unit"] = (
+            f"skipped: {unit_reason}; service state left unchanged"
+        )
 
+    try:
         # 2. Remove the keybind block, the hook line, the rules file. Failures are
         #    reported, not fatal: aborting here would leave the unit masked and every
         #    retry would fail at the same place.
@@ -961,20 +1055,26 @@ def uninstall():
             results["rules_file"] = f"skipped: {exc}"
 
         # 3. Remove the plugin unit and the 0.1.x shared template, each only when
-        #    it carries our marker, restoring any displaced original.
-        try:
-            _remove_unit_file(UNIT_DST_PATH, "unit_file", results)
-        except (OSError, ValueError, ConfigUnreadable, SystemExit) as exc:
-            results["unit_file"] = f"skipped: {exc}"
+        #    ownership is proven, restoring any displaced original. An unowned or
+        #    shadowed unit file is left in place along with its service state.
+        if unit_status in ("owned", "absent"):
+            try:
+                _remove_unit_file(UNIT_DST_PATH, "unit_file", results)
+            except (OSError, ValueError, ConfigUnreadable, SystemExit) as exc:
+                results["unit_file"] = f"skipped: {exc}"
+        else:
+            results["unit_file"] = f"skipped: {unit_reason}"
         try:
             _remove_legacy_unit(results)
         except (OSError, ValueError, ConfigUnreadable, SystemExit) as exc:
             results["legacy_unit"] = f"skipped: {exc}"
     finally:
         # A masked unit must never survive an uninstall (it would block a reinstall),
-        # whatever happened above.
-        _call("systemctl", "--user", "unmask", UNIT_REF)
-        _call("systemctl", "--user", "daemon-reload")
+        # whatever happened above - but never unmask a unit we do not own.
+        if unit_status == "owned":
+            _call("systemctl", "--user", "unmask", UNIT_REF)
+        if unit_status in ("owned", "absent"):
+            _call("systemctl", "--user", "daemon-reload")
 
     # The lock file is deliberately NOT removed: unlinking a lock another process
     # may still hold would let a fresh process create a different inode and both
