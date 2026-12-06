@@ -217,6 +217,13 @@ BACKUP_SUFFIX = ".pre-dropdown-terminal.bak"
 DROPDOWN_APP_ID = "org.omarchy.dropdown-terminal"
 DROPDOWN_WS = "dropdown"
 
+# Top inset used by the first-map window rule and by the CLI when it cannot read
+# the live bar layer. This is Omarchy's stock bar: Style.qml's [bar]
+# size-horizontal (26) at the 12px base font. Themes and font scaling change the
+# real value, so the CLI reads the bar layer's height on every open and this
+# constant is only the fallback - never a promise about the current theme.
+DEFAULT_BAR_HEIGHT = 26
+
 RULES_BEGIN = f"-- BEGIN {MARKER} (generated; do not edit)"
 RULES_END = f"-- END {MARKER}"
 UNIT_BEGIN = f"# BEGIN {MARKER} (foot server unit)"
@@ -358,14 +365,15 @@ if hl and hl.animation then
 end
 
 -- The panel geometry below is mirrored by reposition_panel() in the plugin's
--- CLI (PANEL_X_NUM / PANEL_X_DEN / PANEL_Y): this rule only runs at a window's
--- first map, and the foot server keeps that window alive, so the CLI re-applies
--- it on every open. Change these numbers and the CLI constants with them.
+-- CLI (PANEL_X_NUM / PANEL_X_DEN / PANEL_TOP_FALLBACK): this rule only runs at
+-- a window's first map, and the foot server keeps that window alive, so the CLI
+-- re-applies it on every open. That runtime path reads the bar layer's real
+-- height; the Y below is only the stock fallback for the first map.
 o.window("{DROPDOWN_APP_ID}", {{
   workspace = ddws,
   float = true,
   size = {{ "(monitor_w*80/100)", "(monitor_h*45/100)" }},
-  move = {{ "(monitor_w*10/100)", "36" }},
+  move = {{ "(monitor_w*10/100)", "{DEFAULT_BAR_HEIGHT}" }},
   animation = "slide top",
   border_size = 3,
   rounding = 8,

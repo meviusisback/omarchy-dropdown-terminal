@@ -29,7 +29,11 @@ UNIT="foot-dropdown-terminal.service"
 # (m_size = round(pixel/scale)), so both sides compute the same value.
 PANEL_X_NUM="10"      # RULES_BODY: move = { "(monitor_w*10/100)", ...
 PANEL_X_DEN="100"     # RULES_BODY:     ...
-PANEL_Y="36"          # RULES_BODY: ... , "36" }
+# Fallback only. The live bar height is read from Hyprland's layer list on every
+# open (below), because it follows the theme's [bar] size-horizontal and font
+# scale. This is Omarchy's stock bar (26 at the 12px base font) for the case
+# where the layer list cannot be read at all.
+PANEL_TOP_FALLBACK="26"  # RULES_BODY: ... , "26" }
 
 msg() { printf '%s\n' "$*"; }
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
@@ -470,9 +474,16 @@ end" 2>&1)" || true
 # screen. Re-applying the rule's own numbers on every open makes the position
 # self-healing instead of something the user has to notice and repair.
 #
-# The Lua mirrors RULES_BODY's `move = { "(monitor_w*10/100)", "36" }` (the
-# test suite fails if the two disagree): the rule's values are MONITOR-LOCAL
-# and Hyprland adds the monitor origin when it applies them
+# The Lua mirrors RULES_BODY's X (`move = { "(monitor_w*10/100)", "26" }`) but
+# resolves Y at runtime: the bar's height follows the theme's [bar]
+# size-horizontal and the font scale, so a constant is wrong on any non-stock
+# theme. It reads the live omarchy-bar layer from hl.get_layers() on the panel's
+# own monitor: a top bar's bottom edge is the inset. A hidden bar is parked
+# above the top edge by its whole thickness (Bar.qml), so it yields 0 rather
+# than a permanent gap, and the bar-off toggle is honoured for the same reason;
+# a bar on another edge contributes no top inset. Only when no bar layer can be
+# found is PANEL_TOP_FALLBACK used. The rule's values are MONITOR-LOCAL and
+# Hyprland adds the monitor origin when it applies them
 # (windowGeometry = COMPUTED + MONITOR_POS), while `t.at` and a non-relative
 # hl.dsp.window.move({x, y}) are GLOBAL - so the Lua adds m.x/m.y itself and
 # rounds the result half away from zero, the way the compositor rounds the box
@@ -496,8 +507,8 @@ reposition_panel() {
     printf '%s\n' "reposition_panel: PANEL_X_DEN is not a positive integer, skipping" >&2
     return 1 ;;
   esac
-  case "$PANEL_Y" in ''|*[!0-9]*)
-    printf '%s\n' "reposition_panel: PANEL_Y is not a positive integer, skipping" >&2
+  case "$PANEL_TOP_FALLBACK" in ''|*[!0-9]*)
+    printf '%s\n' "reposition_panel: PANEL_TOP_FALLBACK is not a positive integer, skipping" >&2
     return 1 ;;
   esac
   script="local id = \"$APP_ID\"
@@ -511,11 +522,45 @@ for _, w in ipairs(hl.get_windows()) do
 end
 if t and t.monitor then
   local m = t.monitor
+  local top = ${PANEL_TOP_FALLBACK}
+  local hidden = false
+  if os and io and os.getenv then
+    local home = os.getenv(\"HOME\") or \"\"
+    if home ~= \"\" then
+      local flag = io.open(home .. \"/.local/state/omarchy/toggles/bar-off\", \"r\")
+      if flag then
+        hidden = true
+        flag:close()
+      end
+    end
+  end
+  if hidden then
+    top = 0
+  elseif hl.get_layers then
+    local found = false
+    for _, l in ipairs(hl.get_layers()) do
+      if l.namespace == \"omarchy-bar\" and l.monitor and l.monitor.id == m.id then
+        found = true
+        local bottom = l.y + l.h - m.y
+        if bottom <= 0 then
+          top = 0
+        elseif l.w > l.h and bottom <= l.h then
+          top = bottom
+        else
+          top = 0
+        end
+        break
+      end
+    end
+    if not found then
+      top = ${PANEL_TOP_FALLBACK}
+    end
+  end
   local raw = (((m.transform % 2) == 1) and m.height or m.width) / m.scale
   local logical = math.floor(raw + 0.5)
   local vx = m.x + logical * ${PANEL_X_NUM} / ${PANEL_X_DEN}
   local x = (vx < 0) and math.ceil(vx - 0.5) or math.floor(vx + 0.5)
-  local y = m.y + ${PANEL_Y}
+  local y = m.y + top
   local at = t.at
   if not at or at.x ~= x or at.y ~= y then
     hl.dispatch(hl.dsp.window.move({ window = t, x = x, y = y }))

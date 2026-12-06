@@ -1398,13 +1398,25 @@ class BackendTest(unittest.TestCase):
         assert match is not None
         self.assertIn('PANEL_X_NUM="%s"' % match.group(1), cli)
         self.assertIn('PANEL_X_DEN="%s"' % match.group(2), cli)
-        self.assertIn('PANEL_Y="%s"' % match.group(3), cli)
-        # ...and the Lua must consume them in the rule's exact op order, with
+        # Y is resolved from the live bar layer; the rule's number is only the
+        # fallback, so the two must still agree on that fallback.
+        self.assertIn('PANEL_TOP_FALLBACK="%s"' % match.group(3), cli)
+        # ...and the Lua must consume X in the rule's exact op order, with
         # the monitor origin added HERE the way Hyprland adds it when it
         # applies the rule (t.at and the move dispatch are global coordinates)
         self.assertIn("logical * ${PANEL_X_NUM} / ${PANEL_X_DEN}", cli)
         self.assertIn("m.x + logical *", cli)
-        self.assertIn("m.y + ${PANEL_Y}", cli)
+        # Y is the monitor origin plus the resolved top inset, not a constant.
+        self.assertIn("local y = m.y + top", cli)
+        self.assertIn("local top = ${PANEL_TOP_FALLBACK}", cli)
+        # The live source: the omarchy-bar layer on THIS panel's monitor. Its
+        # bottom edge is the inset; a parked/hidden bar yields 0 (no gap), a bar
+        # on another edge yields 0, and a missing layer falls back above.
+        self.assertIn("hl.get_layers()", cli)
+        self.assertIn('l.namespace == \\"omarchy-bar\\"', cli)
+        self.assertIn("l.monitor.id == m.id", cli)
+        self.assertIn("local bottom = l.y + l.h - m.y", cli)
+        self.assertIn("/.local/state/omarchy/toggles/bar-off", cli)
         # target selection: class AND the plugin's own special workspace, so a
         # client-spoofed class alone can never pick a foreign window
         self.assertIn("w.workspace.name == ws", cli)
@@ -1462,7 +1474,7 @@ class BackendTest(unittest.TestCase):
         # logical size is rounded to the compositor's m_size = round(pixel/scale)
         self.assertIn("math.floor(raw + 0.5)", payload)
         self.assertIn("m.x + logical * 10 / 100", payload)
-        self.assertIn("local y = m.y + 36", payload)
+        self.assertIn("local y = m.y + top", payload)
         self.assertIn("hl.dsp.window.move", payload)
         # the result is read back, not assumed
         self.assertIn("at.x ~= x or at.y ~= y", payload)
@@ -1475,6 +1487,119 @@ class BackendTest(unittest.TestCase):
         self.assertIn("(vx < 0) and math.ceil(vx - 0.5) or math.floor(vx + 0.5)", payload)
         # ...and the non-ok result must be surfaced, not swallowed by `|| true`
         self.assertIn("reposition_panel: error:", out)
+
+    def test_reposition_resolves_the_live_bar_height(self):
+        # The Y inset used to be a hardcoded 36, which both gapped the panel on
+        # a stock 26px bar and clipped it under a taller themed bar. Run the
+        # real reposition Lua against fake layer lists to pin the resolution:
+        # the omarchy-bar layer's bottom edge on the panel's own monitor, zero
+        # for a parked/hidden or non-top bar, the fallback only when no bar
+        # layer exists, and the bar-off toggle winning even over a stale layer.
+        repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        with open(os.path.join(repo, "bin", "omarchy-dropdown-terminal")) as handle:
+            cli = handle.read()
+        constants = cli[cli.index("PLUGIN_ID="):cli.index("\nmsg()")]
+        start = cli.index("reposition_panel() {")
+        end = cli.index("\n}\n", start) + 3
+        function = cli[start:end]
+        shim = (
+            "set -uo pipefail\n"
+            + constants
+            + "\n"
+            'DIR=$(mktemp -d)\n'
+            'SHIM="$DIR/hyprctl"\n'
+            'LOG="$DIR/argv"\n'
+            "export LOGFILE=\"$LOG\"\n"
+            "cat > \"$SHIM\" <<'SHIMEOF'\n"
+            "#!/bin/sh\n"
+            "if [ \"$1\" = eval ]; then printf '%s' \"$2\";"
+            " else printf 'unexpected argv'; fi > \"$LOGFILE\"\n"
+            "printf 'ok'\n"
+            "SHIMEOF\n"
+            "chmod +x \"$SHIM\"\n"
+            "HYPRCTL=\"$SHIM\"\n"
+            + function
+            + "\n"
+            'reposition_panel; echo "rc=$?"\n'
+            'cat "$LOG"\n'
+        )
+        out = terminal_run_bash(shim)
+        self.assertIn("rc=0", out)
+        lua = shutil.which("lua")
+        if lua is None:
+            self.skipTest("no lua interpreter to execute the reposition script")
+        script = out.split("rc=0\n", 1)[1]
+        self.assertIn("local id =", script)
+
+        def lua_literal(value):
+            if isinstance(value, dict):
+                return "{" + ",".join(
+                    "[%s]=%s" % (json.dumps(k), lua_literal(v))
+                    for k, v in value.items()
+                ) + "}"
+            if isinstance(value, (list, tuple)):
+                return "{" + ",".join(lua_literal(v) for v in value) + "}"
+            if isinstance(value, bool):
+                return "true" if value else "false"
+            return json.dumps(value)
+
+        def run_case(layers, monitor, flagged=False):
+            win = {
+                "class": "org.omarchy.dropdown-terminal",
+                "workspace": {"name": "special:dropdown"},
+                "monitor": monitor,
+                "at": {"x": 0, "y": 0},
+            }
+            prelude = (
+                "win = %s\n" % lua_literal(win)
+                + "hl = { get_windows = function() return { win } end,"
+                " get_layers = function() return %s end,"
+                " dsp = { window = { move = function(t) return t end } },"
+                " dispatch = function(t) win.at = { x = t.x, y = t.y } end }\n"
+                % lua_literal(layers)
+            )
+            home = tempfile.mkdtemp(prefix="ddt-lua-home-")
+            self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+            if flagged:
+                flag = os.path.join(
+                    home, ".local", "state", "omarchy", "toggles", "bar-off"
+                )
+                os.makedirs(os.path.dirname(flag))
+                open(flag, "w").close()
+            env = dict(os.environ, HOME=home)
+            completed = subprocess.run(
+                [lua, "-"],
+                input=prelude + script + "\nprint('Y=' .. tostring(win.at.y))\n",
+                capture_output=True, text=True, timeout=20, env=env,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertIn("Y=", completed.stdout, completed.stderr)
+            return int(completed.stdout.rsplit("Y=", 1)[1].strip())
+
+        top = {"id": 1, "x": 0, "y": 0, "width": 2560, "height": 1440,
+               "scale": 1, "transform": 0}
+        second = {"id": 2, "x": 0, "y": 1440, "width": 2560, "height": 1440,
+                  "scale": 1, "transform": 0}
+
+        def bar(monitor_id, y, h, w=2560):
+            return {"namespace": "omarchy-bar", "x": 0, "y": y, "w": w, "h": h,
+                    "monitor": {"id": monitor_id}}
+
+        self.assertEqual(run_case([bar(1, 0, 30)], top), 30)
+        self.assertEqual(run_case([bar(1, -30, 30)], top), 0)
+        self.assertEqual(run_case([bar(1, 1410, 30)], top), 0)
+        self.assertEqual(run_case([bar(1, -10, 30)], top), 20)
+        self.assertEqual(
+            run_case([], top),
+            backend.DEFAULT_BAR_HEIGHT,
+            "a missing bar layer must use the documented fallback",
+        )
+        # Per-monitor: another screen's (taller) bar must not shift this one.
+        self.assertEqual(
+            run_case([bar(1, 0, 30), bar(2, 1440, 40)], second), 40 + 1440
+        )
+        # bar-off wins over a stale on-screen layer: no permanent gap when hidden.
+        self.assertEqual(run_case([bar(1, 0, 30)], top, flagged=True), 0)
 
     def test_reposition_refuses_non_numeric_geometry_constants(self):
         # The geometry constants are spliced into Lua source that hyprctl eval
@@ -1492,7 +1617,7 @@ class BackendTest(unittest.TestCase):
         for override in (
             "PANEL_X_NUM='10) x()'",
             "PANEL_X_DEN='100) x()'",
-            "PANEL_Y='36) x()'",
+            "PANEL_TOP_FALLBACK='26) x()'",
         ):
             shim = (
                 "set -uo pipefail\n"
