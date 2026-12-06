@@ -50,6 +50,34 @@ def terminal_run_bash(script):
     return completed.stdout + completed.stderr
 
 
+def legacy_unit_body(foot):
+    """The exact unit body 0.1.x (v0.1.4) installed, as an independent fixture.
+
+    Literal on purpose: it must not be generated from today's constants, or a
+    regression that makes the current body unrecognisable as legacy would also
+    change the test fixture. 0.1.x used the generic foot-server@.service template
+    and the instance socket `foot-%i.sock`.
+    """
+    return f"""\
+# BEGIN meviusisback.dropdown-terminal (foot server unit)
+[Unit]
+Description=Foot terminal server (drop-down terminal, instance %i)
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+ExecStart={foot} --server=%t/foot-%i.sock --app-id=org.omarchy.dropdown-terminal
+Restart=on-failure
+NonBlocking=true
+UnsetEnvironment=LISTEN_PID LISTEN_FDS LISTEN_FDNAMES
+
+[Install]
+WantedBy=graphical-session.target
+# END meviusisback.dropdown-terminal
+"""
+
+
 class BackendTest(unittest.TestCase):
     def setUp(self):
         cleanup = [
@@ -295,8 +323,8 @@ class BackendTest(unittest.TestCase):
         original = "[Unit]\nDescription=the user's own template\n"
         backend.atomic_write(backend.LEGACY_UNIT_DST_PATH + backend.BACKUP_SUFFIX, original)
         os.chmod(backend.LEGACY_UNIT_DST_PATH + backend.BACKUP_SUFFIX, 0o600)
-        legacy = backend.legacy_unit_body("/usr/bin/foot")
-        self.assertIn(f"--server={backend.LEGACY_UNIT_SERVER}", legacy)
+        legacy = legacy_unit_body("/usr/bin/foot")
+        self.assertIn("--server=%t/foot-%i.sock", legacy)
         backend.atomic_write(backend.LEGACY_UNIT_DST_PATH, legacy)
 
         results = backend.install(quiet=True)
@@ -460,7 +488,7 @@ class BackendTest(unittest.TestCase):
         backend.atomic_write(backend.LEGACY_UNIT_DST_PATH + backend.BACKUP_SUFFIX, original)
         os.chmod(backend.LEGACY_UNIT_DST_PATH + backend.BACKUP_SUFFIX, 0o600)
         backend.atomic_write(
-            backend.LEGACY_UNIT_DST_PATH, backend.legacy_unit_body("/usr/bin/foot")
+            backend.LEGACY_UNIT_DST_PATH, legacy_unit_body("/usr/bin/foot")
         )
 
         backend.CALLS.clear()

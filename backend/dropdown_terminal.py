@@ -251,33 +251,6 @@ WantedBy=graphical-session.target
 """
 
 
-def legacy_unit_body(foot):
-    """The exact unit body 0.1.x (through v0.1.4) installed.
-
-    Kept as a fixture for migration: that generation used the generic
-    foot-server@.service template and the instance socket `foot-%i.sock`, which
-    for the dropdown instance is the same path as the current unit's socket.
-    Ownership checks must recognise it so the upgrade can stop and remove it.
-    """
-    return f"""\
-{UNIT_BEGIN}
-[Unit]
-Description=Foot terminal server (drop-down terminal, instance %i)
-PartOf=graphical-session.target
-After=graphical-session.target
-ConditionEnvironment=WAYLAND_DISPLAY
-
-[Service]
-ExecStart={foot} --server={LEGACY_UNIT_SERVER} --app-id={DROPDOWN_APP_ID}
-Restart=on-failure
-NonBlocking=true
-UnsetEnvironment=LISTEN_PID LISTEN_FDS LISTEN_FDNAMES
-
-[Install]
-WantedBy=graphical-session.target
-{UNIT_END}
-"""
-
 RULES_BODY = f"""\
 {RULES_BEGIN}
 -- Drop-down terminal: centered floating panel on its own special workspace.
