@@ -281,11 +281,11 @@ WantedBy=graphical-session.target
 """
 
 
-# The no_bar key is a hyprbars window rule. It is only emitted when the running
-# compositor reports the plugin (see hyprbars_present() below): on a host without
-# hyprbars an unknown rule key is a permanent hyprctl configerrors entry, and
-# this repo treats configerrors as a signal. The block includes its explanatory
-# comment so the absence path is exactly the pre-hyprbars rules.
+# The no_bar key is a hyprbars window rule. It is only emitted when
+# hyprbars_probe() below reports HYPRBARS_PRESENT: on a host without hyprbars
+# an unknown rule key is a permanent hyprctl configerrors entry, and this repo
+# treats configerrors as a signal. The block includes its explanatory comment so
+# the absence path is exactly the pre-hyprbars rules.
 HYPRBARS_PLUGIN = "hyprbars"
 HYPRBARS_MIN_VERSION = (1, 0)
 HYPRBARS_PRESENT = "present"
@@ -1331,7 +1331,8 @@ def install(quiet=False):
     results["hyprbars"] = hyprbars
     if hyprbars == HYPRBARS_UNKNOWN:
         print(
-            f"hyprbars: unknown ({hyprbars_reason}), titlebar rule not written"
+            f"hyprbars: unknown ({hyprbars_reason}), titlebar rule not written",
+            file=sys.stderr,
         )
 
     # 2. Hook line in hyprland.lua (keys off the full hook line).

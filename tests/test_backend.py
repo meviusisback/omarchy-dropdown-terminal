@@ -351,35 +351,39 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(state, backend.HYPRBARS_UNKNOWN)
         self.assertIn("hyprctl", reason)
 
-    def _install_capture(self):
+    def _install_capture(self, quiet=True):
         output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            results = backend.install(quiet=True)
-        return results, output.getvalue()
+        errors = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            results = backend.install(quiet=quiet)
+        return results, output.getvalue(), errors.getvalue()
 
     def test_install_present_writes_no_bar_and_reports_present(self):
         self._run_with_plugins([{"name": "hyprbars", "version": "1.0"}])
-        results, output = self._install_capture()
+        results, output, errors = self._install_capture()
         self.assertEqual(results["hyprbars"], backend.HYPRBARS_PRESENT)
         self.assertIn(
             '["hyprbars:no_bar"] = true',
             backend.read_text(backend.RULES_PATH),
         )
         self.assertNotIn("titlebar rule not written", output)
+        self.assertNotIn("titlebar rule not written", errors)
 
     def test_install_absent_writes_pre_hyprbars_body_without_a_warning(self):
         self._run_with_plugins([])
-        results, output = self._install_capture()
+        results, output, errors = self._install_capture()
         self.assertEqual(results["hyprbars"], backend.HYPRBARS_ABSENT)
         self.assertEqual(
             backend.read_text(backend.RULES_PATH),
             backend.RULES_BODY_WITHOUT_HYPRBARS,
         )
         self.assertNotIn("titlebar rule not written", output)
+        self.assertNotIn("titlebar rule not written", errors)
 
-    def test_install_unknown_warns_and_reports_unknown(self):
+    def test_install_unknown_warns_on_stderr_and_keeps_stdout_json(self):
         # Unknown must not be reported as absent, must not write the key, and
-        # must say why on the install output.
+        # must say why on stderr. The warning must not corrupt the JSON results
+        # document that install writes to stdout.
         backend.proc.run = self._fake_run
         real = backend.proc.resolve
 
@@ -388,7 +392,7 @@ class BackendTest(unittest.TestCase):
 
         backend.proc.resolve = resolve
         self.addCleanup(setattr, backend.proc, "resolve", real)
-        results, output = self._install_capture()
+        results, output, errors = self._install_capture(quiet=False)
         self.assertEqual(results["hyprbars"], backend.HYPRBARS_UNKNOWN)
         self.assertEqual(
             backend.read_text(backend.RULES_PATH),
@@ -396,8 +400,10 @@ class BackendTest(unittest.TestCase):
         )
         self.assertIn(
             "hyprbars: unknown (hyprctl unavailable), titlebar rule not written",
-            output,
+            errors,
         )
+        self.assertNotIn("hyprbars: unknown", output)
+        self.assertEqual(json.loads(output)["hyprbars"], backend.HYPRBARS_UNKNOWN)
 
     def test_rules_body_reasserts_follow_mouse_after_omarchy_resets_it(self):
         # Regression: Omarchy's workspace-modes.lua caches input.follow_mouse
