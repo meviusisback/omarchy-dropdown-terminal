@@ -19,7 +19,7 @@ A scratch terminal should be one keypress away, on every workspace, with nothing
 
 - **Persistent session** — powered by a `foot` terminal *server* (systemd user unit). Hiding the dropdown never kills your session; only logout or an explicit kill does. If the server ever dies, the next toggle self-heals it.
 - **Real drop animation, from the top** — the terminal lives on its own special workspace at the top edge; toggling plays Hyprland's `specialWorkspace` animation (easeOutQuint) with the direction pinned explicitly, so the panel **drops in from the top** and retracts upward.
-- **Centered geometry** — 80% width, 45% height, just below the top bar, with a rounded 3px border. Geometry is expressed in `monitor_w/H` formulas, so the rule lands relative to whichever monitor the window first maps on. The CLI re-applies the panel's position on every open; after a resolution change, run `omarchy-dropdown-terminal kill` and reopen so a fresh window picks up the new size.
+- **Centered geometry** — 80% width, 45% height, with its top edge flush under the bar and a rounded 3px border. Geometry is expressed in `monitor_w/H` formulas, so the rule lands relative to whichever monitor the window first maps on. On every open the CLI measures the bar's live layer height, so a themed bar or a larger font never clips the terminal, and a hidden bar leaves no gap; after a resolution change, run `omarchy-dropdown-terminal kill` and reopen so a fresh window picks up the new size.
 - **Click outside to dismiss** — a focus watcher hides the dropdown the moment it loses focus. It is **event-driven**: it subscribes to Hyprland's event socket (`activewindow` / `activespecial`), so it costs nothing while you work instead of polling the compositor (if the socket is missing or stale it falls back to a 2 s poll). Dismissal is click-based: the plugin sets `input:follow_mouse = 0` and `float_switch_override_focus = 0` so moving the mouse never steals focus, re-asserts `follow_mouse = 0` (repairing the float setting with it) on workspace/monitor/special-workspace events and runtime config refreshes, and `input:special_fallthrough` lets your click reach the window underneath.
 - **Bar widget** — shows terminal state at a glance (accent = shown). Left click toggles, right click opens a small menu (show/hide, kill server). The state is event-driven too: the watcher publishes it to a small file the widget watches, so there is no periodic status poll.
 - **IPC control** — `omarchy-shell shell toggle meviusisback.dropdown-terminal`, plus `open`, `close`, `kill` and `status` methods.
@@ -85,7 +85,7 @@ Everything runs in your own user session: no network access, no root, and no sys
 Verify with:
 
 ```bash
-python3 tests/test_backend.py        # 108 - config writes, keybind refresh, idempotency, ownership + tool resolution
+python3 tests/test_backend.py        # 109 - config writes, keybind refresh, idempotency, ownership, bar-aware geometry
 python3 tests/test_proc.py           # 21 - trusted-path resolver, bounded output, timeouts
 python3 tests/test_focus_watcher.py  # 41 - event state machine, path validation, state file, socket
 ```
