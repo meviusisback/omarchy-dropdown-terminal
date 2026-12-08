@@ -205,14 +205,19 @@ Panel {
   }
 
   // ---------------- bar button ----------------
-  // No `foreground` binding: the shell's WidgetButton already takes
-  // `bar.barForeground`, the contrast-aware colour the bar's own widgets draw
-  // with. The menu below uses the popup surface's text colour instead, because
-  // its labels sit on this plugin's card, not on the bar.
+  // The shell's WidgetButton foreground defaults to `bar.barForeground`, the
+  // bar's own contrast colour; the arrow overrides it below because it is drawn
+  // on this plugin's box, not on the bar. The menu's labels use the popup
+  // surface's text colour for the same reason.
   BarIconButton {
     id: button
     anchors.fill: parent
     bar: root.bar
+    // The box declared above is filled with Commons.Color.background, so the
+    // arrow takes the theme foreground that pairs with that box. The bar's
+    // contrast colour can equal that fill - on frost both measured #0a0f1c -
+    // which drew the mark in its own background and left it invisible.
+    foreground: Commons.Color.foreground
     text: root.ddState.visible ? "\u2b81" : "\u21e5"
     tooltipText: root.ddState.visible
       ? "Drop-down terminal: shown (" + root.ddState.keybind + ") - right-click for menu"
