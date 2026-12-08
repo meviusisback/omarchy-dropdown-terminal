@@ -16,7 +16,6 @@ Panel {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color accent: Commons.Color.accent
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
@@ -206,6 +205,10 @@ Panel {
   }
 
   // ---------------- bar button ----------------
+  // No `foreground` binding: the shell's WidgetButton already takes
+  // `bar.barForeground`, the contrast-aware colour the bar's own widgets draw
+  // with. The menu below uses the popup surface's text colour instead, because
+  // its labels sit on this plugin's card, not on the bar.
   BarIconButton {
     id: button
     anchors.fill: parent
@@ -249,7 +252,7 @@ Panel {
         Layout.fillWidth: true
         leftAlign: true
         text: root.ddState.visible ? "Hide terminal" : "Show terminal"
-        foreground: root.foreground
+        foreground: Commons.Color.popups.text
         onClicked: {
           root.menuOpen = false
           root.runAction("toggle")
@@ -260,7 +263,7 @@ Panel {
         Layout.fillWidth: true
         leftAlign: true
         text: "Kill server (ends session)"
-        foreground: root.foreground
+        foreground: Commons.Color.popups.text
         onClicked: {
           root.menuOpen = false
           root.runAction("kill")
